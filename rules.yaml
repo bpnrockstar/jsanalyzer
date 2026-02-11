@@ -1,0 +1,2520 @@
+# ============================================================================
+# JSAnalyzer — Security Rules Configuration
+# ============================================================================
+#
+# This file externalizes the detection rules used by BusinessLogicReasoner.
+# Edit this file to enable/disable rules, tune confidence thresholds, or
+# change severity without redeploying code.
+#
+# Search order for this file:
+#   1. Explicit path via BusinessLogicReasoner(rules_path='...')
+#   2. JSANALYZER_RULES_PATH environment variable
+#   3. <project_root>/rules.yaml  (this file)
+#   4. Hardcoded defaults in reasoning_engine.py
+#
+# To revert to defaults: delete or rename this file.
+# ============================================================================
+
+rules:
+
+  # --------------------------------------------------------------------------
+  # DECISION-001: Client-Side Trust Decision
+  # --------------------------------------------------------------------------
+  # Fires when a privilege/auth variable controls a security-relevant action
+  # (API call, redirect, state mutation) with NO server-side verification.
+  - id: "DECISION-001"
+    name: "Client-Side Trust Decision"
+    category: "decision"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.75  # RED TEAM: Reduced from 0.85 - too many false positives
+    conditions:
+      trust_boundary: "client_only"
+      guarded_action_types:
+        - "api_call"
+        - "redirect"
+        - "state_mutation"
+      exclude_ui_actions: true  # RED TEAM: Filter out harmless UI logic
+      min_privilege_confidence: 0.70  # RED TEAM: Only high-confidence privilege vars
+    description_template: >
+      Security decision in client-side JS.
+
+      **Condition:** `{condition}`
+      **Guards:** `{action}`
+      **Why risky:** {evidence}
+
+  # --------------------------------------------------------------------------
+  # PRICE-001: Price Manipulation
+  # --------------------------------------------------------------------------
+  # Fires when a payment-context function uses variables whose role is
+  # USER_INPUT or API_RESPONSE — values the client can tamper with.
+  - id: "PRICE-001"
+    name: "Price Manipulation"
+    category: "price"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.78
+    conditions:
+      intent_category: "payment"
+      role_types:
+        - "user_input"
+        - "api_response"
+    description_template: >
+      Payment uses client-controllable values.
+
+      **Function:** `{function}` (line {line})
+      **User-controlled vars:** {vars}
+
+  # --------------------------------------------------------------------------
+  # ENDPOINT-001: Hidden Admin Endpoint
+  # --------------------------------------------------------------------------
+  # Fires when admin-intent functions reference API endpoints that match
+  # known admin path patterns. These are visible in client-side bundles.
+  - id: "ENDPOINT-001"
+    name: "Hidden Admin Endpoint"
+    category: "endpoint"
+    enabled: true
+    severity: "high"  # RED TEAM: Upgraded - exposed admin endpoints are goldmines
+    confidence_base: 0.75
+    conditions:
+      intent_category: "admin"
+      endpoint_patterns:
+        - "/admin"
+        - "/manage"
+        - "/delete"
+        - "/ban"
+        - "/config"
+        - "/users"
+        - "/settings"
+        - "/suspend"
+        - "/internal"
+        - "/k8s"
+        - "/debug"
+        - "/metrics"
+        - "/actuator"
+    description_template: >
+      Admin API endpoint in frontend JS.
+      **Function:** `{function}` **Endpoints:** {endpoints}
+
+  # --------------------------------------------------------------------------
+  # WORKFLOW-001: Workflow Bypass
+  # --------------------------------------------------------------------------
+  # Fires when a multi-step workflow has skip opportunities (steps without
+  # server validation between them).
+  - id: "WORKFLOW-001"
+    name: "Workflow Bypass"
+    category: "workflow"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.75
+    conditions:
+      min_steps: 2
+    description_template: >
+      Multi-step workflow allows step skipping.
+      **Steps:** {steps}
+      **Without server validation:** {no_server}
+
+  # --------------------------------------------------------------------------
+  # GENERATION-001: Weak Client-Side Generation
+  # --------------------------------------------------------------------------
+  # Fires when a coupon/auth/crypto function uses Math.random or Date.now
+  # — predictable sources unsuitable for security-sensitive values.
+  - id: "GENERATION-001"
+    name: "Weak Client-Side Generation"
+    category: "generation"
+    enabled: true
+    severity: "critical"  # RED TEAM: Upgraded - predictable tokens = account takeover
+    confidence_base: 0.85
+    conditions:
+      intent_categories:
+        - "coupon"
+        - "auth"
+        - "crypto"
+      weak_sources:
+        - "Math.random"
+        - "Date.now"
+        - "_.uniqueId"
+        - "uuid.v1"            # Time-based UUID is predictable
+    description_template: >
+      Predictable value generation in {category} context.
+      **Function:** `{function}` (line {line})
+
+  # --------------------------------------------------------------------------
+  # RACE-001: Race Condition in Critical Flow
+  # --------------------------------------------------------------------------
+  # Fires when a payment/auth function makes multiple parallel API calls
+  # (Promise.all, multiple awaits, multiple fetch calls).
+  - id: "RACE-001"
+    name: "Race Condition in Critical Flow"
+    category: "race"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.72
+    conditions:
+      intent_categories:
+        - "payment"
+        - "auth"
+      min_api_calls: 2
+      parallel_indicators:
+        - "Promise.all"
+        - "Promise.allSettled"
+        - "axios.all"
+    description_template: >
+      Multiple async API calls in {category} function.
+      **Function:** `{function}` **API calls:** {api_calls}
+
+  # --------------------------------------------------------------------------
+  # IDOR-001: IDOR via User-Controlled ID
+  # --------------------------------------------------------------------------
+  # Fires ONLY when a user-controlled ID (from taint source) flows into an
+  # API call WITHOUT ownership validation. This is NOT a simple variable-name
+  # matcher — the engine must prove taint flow from source → API sink.
+  - id: "IDOR-001"
+    name: "IDOR via User-Controlled ID"
+    category: "idor"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.73
+    conditions:
+      # ID must originate from a taint source (not just "variable looks like ID")
+      require_taint_source: true
+      taint_sources_required:
+        - "req.params"
+        - "req.query"
+        - "req.body"
+        - "useParams"
+        - "useSearchParams"
+        - "router.query"
+        - "URLSearchParams.get"
+        - "location.search"
+        - "location.hash"
+        - "$route.params"
+        - "$route.query"
+        - "paramMap.get"
+        - "event.queryStringParameters"
+      id_variable_patterns:
+        - "id"
+        - "Id"
+        - "ID"
+        - "uid"
+        - "userId"
+        - "user_id"
+        - "orderId"
+        - "order_id"
+        - "accountId"
+        - "account_id"
+        - "profileId"
+        - "profile_id"
+        - "orgId"
+        - "organizationId"
+        - "tenantId"
+        - "itemId"
+        - "item_id"
+        - "docId"
+        - "doc_id"
+        - "recordId"
+        - "record_id"
+      # Must be used in an API call sink
+      require_api_sink: true
+      # Must NOT have ownership validation between source and sink
+      ownership_checks_absent:
+        - "req.user.id ==="
+        - "session.userId ==="
+        - "currentUser.id ==="
+        - "isOwner("
+        - "checkOwnership("
+        - "authorize("
+    description_template: >
+      User-controlled ID flows into API call without ownership check.
+      **Function:** `{function}` **IDs:** {ids}
+      **Source:** {taint_source} → **Sink:** {api_call}
+      **Missing:** Ownership validation between source and sink
+
+  # --------------------------------------------------------------------------
+  # PRIVESC-001: Privilege Escalation via Client Storage
+  # --------------------------------------------------------------------------
+  # Fires when a privilege/state flag that controls a security decision is
+  # read from client-side storage (localStorage, sessionStorage, cookie).
+  # An attacker can modify these values via DevTools.
+  - id: "PRIVESC-001"
+    name: "Privilege Escalation via Client Storage"
+    category: "privesc"
+    enabled: true
+    severity: "critical"
+    confidence_base: 0.80
+    conditions:
+      storage_apis:
+        - "localStorage"
+        - "sessionStorage"
+        - "cookie"
+        - "document.cookie"
+        - "localforage"
+      privilege_roles:
+        - "privilege_flag"
+        - "state_flag"
+    description_template: >
+      Privilege variable read from client storage.
+      **Variable:** `{variable}` (role: {role})
+      **Storage:** {storage}
+
+  # --------------------------------------------------------------------------
+  # TOKEN-001: Insecure Token Storage
+  # --------------------------------------------------------------------------
+  # Fires when authentication tokens (JWT, access tokens, API keys) are
+  # stored in localStorage or sessionStorage instead of httpOnly cookies.
+  # These are accessible to XSS attacks.
+  - id: "TOKEN-001"
+    name: "Insecure Token Storage"
+    category: "token"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.82
+    conditions:
+      insecure_apis:
+        - "localStorage.setItem"
+        - "sessionStorage.setItem"
+        - "localStorage["
+      token_variable_patterns:
+        - "token"
+        - "access_token"
+        - "accessToken"
+        - "jwt"
+        - "auth"
+        - "bearer"
+        - "refresh_token"
+        - "refreshToken"
+        - "session"
+        - "apiKey"
+        - "api_key"
+        - "secret"
+    description_template: >
+      Auth token stored in insecure client-side storage.
+      **Function:** `{function}` **Tokens:** {tokens}
+
+  # --------------------------------------------------------------------------
+  # PII-STORAGE-001: PII Storage in Client-Side Storage
+  # --------------------------------------------------------------------------
+  # Fires when personally identifiable information (PII) is stored in
+  # localStorage, sessionStorage, or cookies without encryption.
+  - id: "PII-STORAGE-001"
+    name: "PII Storage in Client-Side Storage"
+    severity: "medium"
+    confidence_base: 0.72
+    enabled: true
+    category: "privacy"
+    conditions:
+      require_taint_flow: true
+      taint_sources_required:
+        - ".email"
+        - ".userEmail"
+        - ".username"
+        - ".firstName"
+        - ".lastName"
+        - ".fullName"
+        - ".phoneNumber"
+        - ".address"
+        - ".ssn" 
+        - ".creditCard"
+        - "email"
+        - "firstName"
+        - "lastName"
+        - "phoneNumber"
+        - "address"
+        - "ssn"
+      storage_sinks:
+        - "localStorage.setItem"
+        - "sessionStorage.setItem"
+        - "localStorage"
+        - "sessionStorage"
+        - "document.cookie"
+      # Fire only when PII data flows to storage without encryption patterns
+      encryption_guards_absent:
+        - "encrypt"
+        - "cipher"
+        - "crypto"
+        - "btoa"
+        - "hash"
+    description_template: >
+      **PII STORAGE:** Personal information flows to client storage without encryption.
+      **Source:** `{taint_source}` → **Storage:** `{storage_sink}`
+      **Function:** `{function}` (line {line})
+      **Risk:** Data exposure via client storage
+
+  # --------------------------------------------------------------------------
+  # CSS-INJECTION-001: CSS Property Injection
+  # --------------------------------------------------------------------------
+  # Fires when user input flows to CSS properties without sanitization.
+  # CSS injection can be used for data exfiltration via CSS selectors.
+  - id: "CSS-INJECTION-001"
+    name: "CSS Property Injection"
+    severity: "medium"
+    confidence_base: 0.68
+    enabled: true
+    category: "xss"
+    conditions:
+      require_taint_flow: true
+      taint_sources_required:
+        - ".style"
+        - ".className"
+        - ".backgroundImage"
+        - ".backgroundColor"
+        - ".cssText"
+        - ".color"
+        - ".border"
+        - ".content"
+        - "location.search"
+        - "location.hash"
+        - "URLSearchParams.get"
+      css_sinks:
+        - ".style"
+        - "style.cssText"
+        - "style.backgroundImage"
+        - "style.backgroundColor"
+        - "style.color"
+        - "style.border"
+        - "style.content"
+        - "className"
+        - "setAttribute"
+        - "CSSStyleSheet.insertRule"
+        - "styleSheet.addRule"
+        - "setProperty"
+      # Fire only when none of these sanitization guards exist
+      css_sanitization_guards_absent:
+        - "encodeURIComponent"
+        - "escape"
+        - "sanitize"
+        - "filter"
+        - "replace(/[^a-zA-Z0-9]/g"
+        - ".replace("
+    description_template: >
+      **CSS INJECTION:** User input flows to CSS property without sanitization.
+      **Source:** `{taint_source}` → **Sink:** `{css_sink}`
+      **Function:** `{function}` (line {line})
+      **Attack:** CSS-based data exfiltration
+
+  # --------------------------------------------------------------------------
+  # VALIDATION-001: Client-Only Validation
+  # --------------------------------------------------------------------------
+  # Fires when a function performs input validation (regex, length checks,
+  # type checks) and guards an action (submit, save, navigate) but makes
+  # NO server API call — meaning the validation can be completely bypassed.
+  - id: "VALIDATION-001"
+    name: "Client-Only Validation"
+    category: "validation"
+    enabled: true
+    severity: "low"  # RED TEAM: Downgraded - too noisy, focus on payment/auth contexts
+    confidence_base: 0.55
+    conditions:
+      validation_patterns:
+        - "validate"
+        - "isValid"
+        - "check"
+        - "verify"
+        - ".test("
+        - ".match("
+        - ".length >"
+        - ".length <"
+        - "parseInt("
+        - "isNaN("
+        - "typeof "
+        - "instanceof"
+      # AST node types the engine should detect (preferred over string matching).
+      # The engine uses tree-sitter AST; these survive minification/obfuscation.
+      ast_node_types:
+        - { node: "BinaryExpression", operator: [">", "<", ">=", "<=", "===", "!=="], desc: "Comparison check" }
+        - { node: "CallExpression", callee_property: "test", desc: "RegExp.test()" }
+        - { node: "CallExpression", callee_property: "match", desc: "String.match()" }
+        - { node: "UnaryExpression", operator: "typeof", desc: "typeof check" }
+        - { node: "BinaryExpression", operator: "instanceof", desc: "instanceof check" }
+        - { node: "CallExpression", callee_property: "includes", desc: "Array/String.includes()" }
+        - { node: "MemberExpression", property: "length", desc: "Length property access" }
+      min_validation_hits: 3  # RED TEAM: Higher threshold to reduce noise
+      guarded_actions:
+        - "submit"
+        - "send"
+        - "save"
+        - "update"
+        - "create"
+      exclude_ui_only: true  # RED TEAM: Filter out cosmetic validation
+    description_template: >
+      Input validation without server enforcement.
+      **Function:** `{function}` **Validation patterns:** {count}
+
+  # --------------------------------------------------------------------------
+  # OAUTH-001: OAuth Token Leakage
+  # --------------------------------------------------------------------------
+  # Fires when an auth function reads tokens from URL fragments
+  # (location.hash) — the OAuth implicit grant anti-pattern. Tokens in
+  # fragments leak via Referer headers, browser history, and server logs.
+  - id: "OAUTH-001"
+    name: "OAuth Token Leakage"
+    category: "oauth"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.77
+    conditions:
+      fragment_read_apis:
+        - "location.hash"
+        - "window.location.hash"
+        - "document.location.hash"
+        - "URLSearchParams"
+        - "getParameter"
+        - "url.searchParams"
+      token_keywords:
+        - "access_token"
+        - "token"
+        - "id_token"
+        - "code"
+        - "state"
+    description_template: >
+      OAuth token extracted from URL fragment.
+      **Function:** `{function}`
+      **Risk:** Tokens leak via Referer header and browser history
+
+  # --------------------------------------------------------------------------
+  # MASSASSIGN-001: Mass Assignment via API
+  # --------------------------------------------------------------------------
+  # Fires when user input is spread (...data, Object.assign) directly into
+  # an API request payload. Attackers can inject extra fields like
+  # role=admin, isAdmin=true, price=0.
+  - id: "MASSASSIGN-001"
+    name: "Mass Assignment via API"
+    category: "massassign"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.71
+    conditions:
+      spread_patterns:
+        - "...req.body"
+        - "...request.body"
+        - "...formData"
+        - "...data"
+        - "...params"
+        - "...input"
+        - "...values"
+        - "...fields"
+        - "Object.assign("
+    description_template: >
+      User input spread into API payload without field filtering.
+      **Function:** `{function}` **Patterns:** {patterns}
+      **API calls:** {api_calls}
+
+  # --------------------------------------------------------------------------
+  # STATESYNC-001: Security State Desync
+  # --------------------------------------------------------------------------
+  # Fires when security-relevant client state (isAdmin, isPremium, role)
+  # is mutated via setState/dispatch/commit without any server API call.
+  # An attacker can manipulate this state to bypass restrictions.
+  - id: "STATESYNC-001"
+    name: "Security State Desync"
+    category: "statesync"
+    enabled: true
+    severity: "medium"
+    confidence_base: 0.69
+    conditions:
+      state_mutation_apis:
+        - "setState"
+        - "dispatch"
+        - "commit"
+        - "store.set"
+        - "zustand"
+        - "recoil"
+        - "jotai"
+        - "$set"
+        - "assign"
+      security_state_patterns:
+        - "isAdmin"
+        - "isAuth"
+        - "isLoggedIn"
+        - "isPremium"
+        - "role"
+        - "permission"
+        - "canAccess"
+        - "hasAccess"
+        - "isVerified"
+        - "subscription"
+        - "tier"
+    description_template: >
+      Security state modified without server validation.
+      **Function:** `{function}` **States:** {states}
+
+  # --------------------------------------------------------------------------
+  # PAYMENT-DEPENDENCY-001: Premature Payment Success (RED TEAM HIGH PRIORITY)
+  # --------------------------------------------------------------------------
+  # Fires when status = "PAID"/"COMPLETED"/"SUCCESS" is set WITHOUT
+  # server response validation. This is the #1 payment bypass vector.
+  - id: "PAYMENT-DEPENDENCY-001"
+    name: "Premature Payment Success"
+    category: "payment"
+    enabled: true
+    severity: "critical"
+    confidence_base: 0.90
+    conditions:
+      intent_category: "payment"
+      success_states:
+        - "PAID"
+        - "COMPLETED"
+        - "SUCCESS"
+        - "CONFIRMED"
+        - "SETTLED"
+        - "APPROVED"
+        - "PROCESSED"
+      required_server_validation:
+        - "response.ok"
+        - "res.status"
+        - "response.status"
+        - ".status === 200"
+        - "response.success"
+        - "result.success"
+        - "data.success"
+    description_template: >
+      **CRITICAL:** Payment success status set without server confirmation.
+      **Status:** `{status}` **Line:** {line}
+      **Missing:** Server response validation
+      **Attack:** Set PAID status → bypass payment
+
+  # --------------------------------------------------------------------------
+  # CROSS-MUTATION-001: Cross-Function Variable Manipulation
+  # --------------------------------------------------------------------------
+  # Fires when payment-critical variables are modified in one function
+  # and used in another. Race condition + state corruption vector.
+  - id: "CROSS-MUTATION-001"
+    name: "Cross-Function Payment Variable Mutation"
+    category: "mutation"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.82
+    conditions:
+      payment_variables:
+        - "price"
+        - "total"
+        - "amount"
+        - "cost"
+        - "discount"
+        - "balance"
+        - "payment"
+        - "charge"
+        - "fee"
+      cross_function_risk: true
+    description_template: >
+      Payment variable modified across function boundaries.
+      **Variable:** `{variable}` **Writers:** {writers}
+      **Readers:** {readers}
+      **Attack:** Modify price between discount() and pay()
+
+  # --------------------------------------------------------------------------
+  # OBJECT-VALIDITY-001: Weak Payment Object Validation
+  # --------------------------------------------------------------------------
+  # Fires when fetch body contains payment objects with missing validation
+  # for empty items, negative prices, zero quantities.
+  - id: "OBJECT-VALIDITY-001"
+    name: "Weak Payment Object Validation"
+    category: "validation"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.78
+    conditions:
+      payment_endpoints:
+        - "/pay"
+        - "/payment"
+        - "/checkout"
+        - "/order"
+        - "/purchase"
+        - "/charge"
+      critical_fields:
+        - "items"
+        - "price"
+        - "amount"
+        - "total"
+        - "quantity"
+        - "qty"
+      validation_checks:
+        - "items.length"
+        - "price > 0"
+        - "amount > 0"
+        - "quantity > 0"
+        - "!isEmpty"
+        - "Array.isArray"
+    description_template: >
+      Payment payload lacks critical validation.
+      **Endpoint:** {endpoint} **Missing:** {validation}
+      **Attack:** Empty cart purchase, negative pricing, zero quantity
+
+  # --------------------------------------------------------------------------
+  # DYNAMIC-BEHAVIOR-001: Dynamic Code Execution Risk
+  # --------------------------------------------------------------------------
+  # Flags dangerous dynamic patterns that static analysis cannot follow.
+  # Used as metadata enhancement, not standalone findings.
+  - id: "DYNAMIC-BEHAVIOR-001"
+    name: "Dynamic Code Execution Risk"
+    category: "dynamic"
+    enabled: true
+    severity: "medium"  # Upgraded: eval(userInput) is exploitable, not just metadata
+    confidence_base: 0.80
+    # Severity auto-escalates to HIGH when user_controlled_indicators are present.
+    # Stays MEDIUM when only static dynamic patterns are found (no user input).
+    severity_escalation:
+      condition: "user_controlled_indicator_present"
+      escalated_severity: "high"
+      escalated_confidence: 0.90
+    conditions:
+      dynamic_patterns:
+        - "window[atob("
+        - "window[btoa("
+        - "eval("
+        - "Function("
+        - "new Function("
+        - "import(`"
+        - "require(`"
+        - "setTimeout(\""  # String-based setTimeout
+        - "setInterval(\""
+      user_controlled_indicators:
+        - "${user"
+        - "${input"
+        - "${param"
+        - "${data"
+        - "${query"
+    description_template: >
+      **WARNING:** Dynamic code execution detected.
+      **Pattern:** {pattern} **Line:** {line}
+      **Note:** Static analysis may miss runtime behavior
+      **Manual Test:** Injection via {pattern}
+
+  # --------------------------------------------------------------------------
+  # CLIENT-ONLY-AUTH-001: Client-Only Authentication Logic
+  # --------------------------------------------------------------------------
+  # Fires when AUTH intent functions have no server calls or token writes.
+  # Complete client-side auth bypass vector.
+  - id: "CLIENT-ONLY-AUTH-001"
+    name: "Client-Only Authentication Logic"
+    category: "auth"
+    enabled: true
+    severity: "critical"
+    confidence_base: 0.85
+    conditions:
+      intent_category: "auth"
+      requires_server_call: false
+      requires_token_write: false
+      server_call_patterns:
+        - "fetch("
+        - "axios("
+        - "XMLHttpRequest"
+        - "ajax("
+      token_write_patterns:
+        - "localStorage.setItem"
+        - "sessionStorage.setItem"
+        - "document.cookie"
+        - "setToken"
+        - "saveAuth"
+    description_template: >
+      **CRITICAL:** Authentication logic is entirely client-side.
+      **Function:** `{function}` **Line:** {line}
+      **Missing:** Server validation and token persistence
+      **Attack:** Bypass auth via DevTools
+
+  # --------------------------------------------------------------------------
+  # THIRD-PARTY-NOISE-001: Analytics Data Flow (Noise Reduction)
+  # --------------------------------------------------------------------------
+  # Reduces severity when payment data flows ONLY to legitimate analytics.
+  # Keeps high severity when flowing to both analytics AND payment endpoints.
+  - id: "THIRD-PARTY-NOISE-001"
+    name: "Analytics Data Flow"
+    category: "third_party"
+    enabled: true
+    severity: "low"  # RED TEAM: Reduce noise for pure analytics flows
+    confidence_base: 0.40
+    conditions:
+      intent_category: "tracking"
+      analytics_sinks:
+        - "gtag("
+        - "fbq("
+        - "analytics.track"
+        - "segment.track"
+        - "mixpanel.track"
+        - "amplitude.track"
+        - "dataLayer.push"
+        - "_gaq.push"
+      payment_flow: false  # Only analytics, no payment endpoints
+    description_template: >
+      Payment data flows to analytics only.
+      **Sinks:** {analytics_sinks}
+      **Risk Level:** Low (legitimate tracking)
+
+  # --------------------------------------------------------------------------
+  # LOGGING-001: Sensitive Data Logging
+  # --------------------------------------------------------------------------
+  # Fires when authentication or sensitive variables are passed to logging APIs.
+  - id: "LOGGING-001"
+    name: "Sensitive Data Logging"
+    category: "logging"
+    enabled: true
+    severity: "medium"
+    confidence_base: 0.65
+    conditions:
+      intent_category: "auth"
+      logging_apis:
+        - "console.log"
+        - "console.info"
+        - "console.debug"
+        - "console.warn"
+        - "console.error"
+        - "logger.info"
+        - "logger.debug"
+        - "logger.warn"
+        - "logger.error"
+        - "winston.log"
+        - "pino.info"
+      sensitive_variables:
+        - "password"
+        - "token"
+        - "secret"
+        - "key"
+        - "auth"
+        - "bearer"
+        - "credential"
+        - "ssn"
+        - "creditCard"
+    description_template: >
+      Sensitive authentication data logged to console.
+      **Variable:** `{variable}`
+
+  # --------------------------------------------------------------------------
+  # DEBUG-001: Production Debugging Leftovers
+  # --------------------------------------------------------------------------
+  # Fires when debugging statements or flags are found in production code.
+  - id: "DEBUG-001"
+    name: "Production Debugging Leftovers"
+    category: "config"
+    enabled: true
+    severity: "low"
+    confidence_base: 0.90
+    conditions:
+      debug_patterns:
+        - "debugger"
+        - "enableDebug"
+        - "debug: true"
+        - "debug:true"
+        - "DEBUG=true"
+        - "__DEV__"
+        - "devMode"
+        - "testMode"
+        - "VERBOSE"
+    description_template: >
+      Debugging code found in production artifact.
+
+  # --------------------------------------------------------------------------
+  # LLM-001: Insecure LLM Interaction (Prompt Injection Risk)
+  # --------------------------------------------------------------------------
+  # Fires when user input is directly concatenated into a string sent to
+  # an AI model API (OpenAI, Anthropic, etc.) without templating/sanitization.
+  - id: "LLM-001"
+    name: "Insecure LLM Interaction"
+    category: "llm"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.80
+    conditions:
+      llm_apis:
+        - "openai.createCompletion"
+        - "openai.chat.completions.create"
+        - "anthropic.messages.create"
+        - "langchain"
+        - "huggingface.inference"
+      danger_patterns:
+        - "${input"
+        - "+ input"
+        - "+ userQuery"
+        - "concat(input)"
+    description_template: >
+      **PROMPT INJECTION:** User input concatenated directly into LLM prompt.
+      **Function:** `{function}`
+
+  # --------------------------------------------------------------------------
+  # IAC-001: Insecure Infrastructure Configuration
+  # --------------------------------------------------------------------------
+  # Fires on JS/TS IaC code (CDK/Pulumi) that creates open resources.
+  - id: "IAC-001"
+    name: "Insecure Cloud Resource"
+    category: "iac"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.95
+    conditions:
+      iac_patterns:
+        - "publicReadAccess: true"
+        - "0.0.0.0/0"
+        - "authorization: 'NONE'"
+        - "managedPolicies: ['AdministratorAccess']"
+    description_template: >
+      **CLOUD RISK:** Insecure infrastructure configuration detected.
+      **Pattern:** {pattern}
+
+  # --------------------------------------------------------------------------
+  # OPENREDIR-001: Open Redirect via URL Parameter
+  # --------------------------------------------------------------------------
+  # Fires when a URL parameter (taint source) flows into a redirect sink
+  # (location.href, window.open, location.assign, location.replace)
+  # without a whitelist/allowlist check. Bug-bounty critical.
+  - id: "OPENREDIR-001"
+    name: "Open Redirect via URL Parameter"
+    category: "redirect"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.82
+    conditions:
+      require_taint_source: true
+      taint_sources_required:
+        - "location.search"
+        - "location.hash"
+        - "URLSearchParams.get"
+        - "searchParams.get"
+        - "req.query"
+        - "router.query"
+        - "useSearchParams"
+        - "$route.query"
+        # Minified patterns for object properties
+        - ".url"
+        - ".href"
+        - ".redirect"
+        - ".link"
+        - ".src"
+        - ".target"
+      redirect_sinks:
+        - "location.href"
+        - "location.assign"
+        - "location.replace"
+        - "window.open"
+        - "window.location"
+        - "res.redirect"
+        - "navigate("
+      # Fire only when none of these whitelist guards exist between source and sink
+      whitelist_guards_absent:
+        - "allowedDomains"
+        - "allowedUrls"
+        - "whitelist"
+        - "allowlist"
+        - "validRedirects"
+        - ".startsWith('/')"
+        - ".startsWith(window.location.origin)"
+        - "new URL("
+        - "isValidRedirect"
+        - "isSafeUrl"
+    description_template: >
+      **OPEN REDIRECT:** URL parameter flows to redirect sink without whitelist check.
+      **Source:** `{taint_source}` → **Sink:** `{redirect_sink}`
+      **Function:** `{function}` (line {line})
+      **Attack:** Phishing via trusted domain redirect
+
+  # --------------------------------------------------------------------------
+  # DOMCLOBBER-001: DOM Clobbering Attack Vector
+  # --------------------------------------------------------------------------
+  # Fires when document.forms[name], document.getElementById, or named DOM
+  # element access is used in security-relevant logic (auth checks, URL
+  # construction, config loading). Attackers inject HTML elements to shadow
+  # JS variables. Works even with strict CSP.
+  - id: "DOMCLOBBER-001"
+    name: "DOM Clobbering"
+    category: "dom_clobbering"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.75
+    conditions:
+      clobber_vectors:
+        - "document.forms"          # <form name="x"> clobbers document.forms.x
+        - "document.getElementById" # Can be clobbered by <img id="x">
+        - "document.anchors"
+        - "document.images"
+        - "document.embeds"
+        - "window."                 # Named elements clobber window.NAME
+      security_usage_context:
+        - "if ("                    # Used in conditionals
+        - "=== '"                   # Used in comparisons
+        - ".href"                   # Used for URL construction
+        - ".src"                    # Used for resource loading
+        - ".action"                 # Used for form action
+        - "fetch("                  # Used in fetch URL
+        - "eval("                   # Used in eval
+    description_template: >
+      **DOM CLOBBERING:** Named DOM element access in security-relevant context.
+      **Vector:** `{clobber_vector}` **Context:** `{security_context}`
+      **Attack:** Inject `<form name=x>` to shadow JS variable and bypass checks
+
+  # --------------------------------------------------------------------------
+  # POSTMSG-001: PostMessage Data Used in Dangerous Sink
+  # --------------------------------------------------------------------------
+  # Fires when event.data from postMessage flows into eval/innerHTML/etc
+  # without origin validation. This is a real XSS vector.
+  - id: "POSTMSG-001"
+    name: "PostMessage to Dangerous Sink"
+    category: "postmessage_xss"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.85
+    conditions:
+      require_taint_source: true
+      taint_sources_required:
+        - "event.data"
+        - "e.data"
+        - "MessageEvent.data"
+        - "message.data"
+      dangerous_sinks:
+        - "innerHTML"
+        - "outerHTML"
+        - "document.write"
+        - "eval"
+        - "Function"
+        - "new Function"
+        - "setTimeout"
+        - "setInterval"
+        - "location.href"
+        - "window.open"
+        - "dangerouslySetInnerHTML"
+        - "v-html"
+        - "insertAdjacentHTML"
+        - "script.src"
+        - "$.html"
+      # Fire only when origin check is absent
+      origin_check_absent:
+        - "event.origin ==="
+        - "e.origin ==="
+        - "event.origin !=="
+        - "origin === "
+        - "allowedOrigins"
+        - "trustedOrigins"
+    description_template: >
+      **POSTMESSAGE XSS:** event.data flows to dangerous sink without origin validation.
+      **Source:** `{taint_source}` → **Sink:** `{dangerous_sink}`
+      **Function:** `{function}` (line {line})
+      **Attack:** window.postMessage from attacker-controlled iframe
+
+  # --------------------------------------------------------------------------
+  # CORS-REFLECT-001: Reflected Origin with Credentials
+  # --------------------------------------------------------------------------
+  # The #1 real CORS misconfiguration in bug bounties. Fires when:
+  # ACAO reflects the request Origin AND Access-Control-Allow-Credentials: true
+  # This is a standalone rule, not just a check — it needs its own severity.
+  - id: "CORS-REFLECT-001"
+    name: "CORS Reflected Origin with Credentials"
+    category: "cors"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.90
+    conditions:
+      # Both conditions must be true simultaneously
+      acao_reflects_request_origin: true
+      access_control_allow_credentials: true
+      # Patterns that indicate reflection
+      reflection_indicators:
+        - "res.setHeader('Access-Control-Allow-Origin', req.headers.origin)"
+        - "res.header('Access-Control-Allow-Origin', origin)"
+        - "Access-Control-Allow-Origin: ${origin}"
+        - "Access-Control-Allow-Origin: ' + origin"
+        - "response.headers['Access-Control-Allow-Origin'] = request.origin"
+      # Guards that suppress this rule (actual validation exists)
+      origin_validation_absent:
+        - "allowedOrigins.includes"
+        - "whitelist.indexOf"
+        - "validOrigins.has"
+        - "CORS_WHITELIST"
+        - "allowedDomains"
+        - "origin === '"  # Exact origin comparison
+    description_template: >
+      **CORS REFLECTED ORIGIN + CREDENTIALS:** Server reflects request Origin
+      as Access-Control-Allow-Origin while also setting credentials: true.
+      **Impact:** Any website can read authenticated responses from this API.
+      **PoC:** `fetch('https://target/api', {credentials:'include'})` from attacker domain.
+
+  # --------------------------------------------------------------------------
+  # SSTI-001: Server-Side Template Injection via Client Input
+  # --------------------------------------------------------------------------
+  # Fires when user input flows into template engine compile/render calls.
+  # Top bug bounty find — real injection bugs with RCE potential.
+  - id: "SSTI-001"
+    name: "Template Injection via User Input"
+    category: "template_injection"
+    enabled: true
+    severity: "critical"
+    confidence_base: 0.88
+    conditions:
+      require_taint_source: true
+      taint_sources_required:
+        - "req.body"
+        - "req.query"
+        - "req.params"
+        - "event.data"
+        - "location.search"
+        - "location.hash"
+        - "URLSearchParams.get"
+        - "document.getElementById"
+        - "element.value"
+      template_sinks:
+        - "Handlebars.compile"
+        - "ejs.render"
+        - "ejs.compile"
+        - "_.template"
+        - "doT.template"
+        - "pug.render"
+        - "pug.compile"
+        - "nunjucks.renderString"
+        - "nunjucks.render"
+        - "jade.render"
+        - "Mustache.render"
+        - "Twig.twig"
+        - "marko.render"
+        - "Vue.compile"
+        - "art-template"
+      sanitization_absent:
+        - "escapeExpression"
+        - "Handlebars.Utils.escapeExpression"
+        - "sanitize"
+        - "escape"
+    description_template: >
+      **TEMPLATE INJECTION:** User input flows to template compile/render.
+      **Source:** `{taint_source}` → **Sink:** `{template_sink}`
+      **Severity:** CRITICAL — RCE via `{{constructor.constructor('return process')().exit()}}`
+      **Attack:** Inject template syntax to execute server-side code.
+
+  # --------------------------------------------------------------------------
+  # RACE-PAY-002: Double-Spend Race Condition in Payment
+  # --------------------------------------------------------------------------
+  # Fires when a payment/checkout function can be called with parallel
+  # requests using the same orderId/transactionId — allowing double-spend.
+  - id: "RACE-PAY-002"
+    name: "Payment Double-Spend Race Condition"
+    category: "race_condition"
+    enabled: true
+    severity: "high"
+    confidence_base: 0.78
+    conditions:
+      # Function must be payment-related
+      payment_indicators:
+        - "pay"
+        - "payment"
+        - "checkout"
+        - "purchase"
+        - "charge"
+        - "transaction"
+        - "order"
+        - "billing"
+      # Must have an async API call (fetch/axios) — meaning it's server-bound
+      async_api_call: true
+      # Must use an identifier that looks like an order/transaction ID
+      id_parameter_patterns:
+        - "orderId"
+        - "order_id"
+        - "transactionId"
+        - "transaction_id"
+        - "paymentId"
+        - "payment_id"
+        - "invoiceId"
+        - "chargeId"
+      # No idempotency protection detected
+      idempotency_absent:
+        - "idempotencyKey"
+        - "idempotency_key"
+        - "Idempotency-Key"
+        - "requestId"
+        - "nonce"
+        - "mutex"
+        - "lock"
+        - "semaphore"
+    description_template: >
+      **PAYMENT RACE:** Payment function callable in parallel without idempotency guard.
+      **Function:** `{function}` **ID param:** `{id_param}`
+      **Attack:** Send 2+ concurrent requests with same orderId → double charge / free item.
+
+
+# ============================================================================
+# TAINT ANALYSIS — Sources, Sinks, Sanitizers, Safe Receivers
+# ============================================================================
+# Loaded by TaintEngine and InterproceduralTaintEngine at startup.
+# Add entries here instead of editing Python dicts.
+#
+# source format:   name: { type: <TaintType>, desc: "..." }
+# sink format:     name: { category: "xss"|"eval"|..., desc: "..." }
+# sanitizer format: name: { kind: "function"|"namespace" }
+# safe_receiver format: method: [list of safe object names]
+# ============================================================================
+
+taint_sources:
+  # ── URL-based sources ────────────────────────────────────────────────
+  "location.hash":          { type: "url", desc: "URL hash fragment" }
+  "location.search":        { type: "url", desc: "URL query string" }
+  "location.href":          { type: "url", desc: "Full URL" }
+  "location.pathname":      { type: "url", desc: "URL pathname" }
+  "document.URL":           { type: "url", desc: "Document URL" }
+  "document.documentURI":   { type: "url", desc: "Document URI" }
+  "document.referrer":      { type: "url", desc: "Referrer URL" }
+  "window.name":            { type: "url", desc: "Window name" }
+
+  # ── Storage sources ─────────────────────────────────────────────────
+  "localStorage.getItem":   { type: "storage", desc: "Local storage" }
+  "sessionStorage.getItem": { type: "storage", desc: "Session storage" }
+  "document.cookie":        { type: "storage", desc: "Cookie data" }
+
+  # ── DOM sources ──────────────────────────────────────────────────────
+  "document.getElementById":  { type: "dom", desc: "DOM element" }
+  "document.querySelector":   { type: "dom", desc: "DOM element" }
+  "document.querySelectorAll": { type: "dom", desc: "DOM elements" }
+  "element.innerHTML":        { type: "dom", desc: "Element HTML" }
+  "element.innerText":        { type: "dom", desc: "Element text" }
+  "element.value":            { type: "dom", desc: "Input value" }
+
+  # ── Message sources ─────────────────────────────────────────────────
+  "event.data":             { type: "postmessage", desc: "PostMessage data" }
+  "e.data":                 { type: "postmessage", desc: "PostMessage data" }
+
+  # ── React framework sources ─────────────────────────────────────────
+  "useParams":              { type: "url", desc: "React Router useParams hook" }
+  "useSearchParams":        { type: "url", desc: "React Router useSearchParams hook" }
+  "useLocation":            { type: "url", desc: "React Router useLocation hook" }
+  "useNavigate":            { type: "url", desc: "React Router useNavigate hook" }
+  "useMatch":               { type: "url", desc: "React Router useMatch hook" }
+  "match.params":           { type: "url", desc: "React Router v5 match.params" }
+  "history.location":       { type: "url", desc: "React Router history.location" }
+  "location.state":         { type: "url", desc: "React Router location state" }
+  "props.":                 { type: "user_input", desc: "React functional component props" }
+  "this.props.":            { type: "user_input", desc: "React class component props" }
+  "props.children":         { type: "user_input", desc: "React children prop" }
+  "props.dangerouslySetInnerHTML": { type: "user_input", desc: "React dangerous prop" }
+
+  # ── Minified/Generic object property sources ─────────────────────────────────────
+  ".url":                  { type: "url", desc: "Object URL property (minified)" }
+  ".href":                 { type: "url", desc: "Object HREF property (minified)" }
+  ".redirect":             { type: "url", desc: "Object redirect property (minified)" }
+  ".link":                 { type: "url", desc: "Object link property (minified)" }
+  ".src":                  { type: "url", desc: "Object source property (minified)" }
+  ".target":               { type: "url", desc: "Object target property (minified)" }
+  ".destination":          { type: "url", desc: "Object destination property (minified)" }
+  ".returnUrl":            { type: "url", desc: "Object return URL property (minified)" }
+  ".next":                 { type: "url", desc: "Object next property (minified)" }
+  ".goto":                 { type: "url", desc: "Object goto property (minified)" }
+
+  # ── Next.js sources ─────────────────────────────────────────────────
+  "useRouter":              { type: "url", desc: "Next.js useRouter hook" }
+  "router.query":           { type: "url", desc: "Next.js router query params" }
+  "router.asPath":          { type: "url", desc: "Next.js router path" }
+  "getServerSideProps":     { type: "user_input", desc: "Next.js server props" }
+  "getStaticProps":         { type: "user_input", desc: "Next.js static props" }
+  "useQuery":               { type: "user_input", desc: "React Query data hook" }
+  "useMutation":            { type: "user_input", desc: "React Query mutation hook" }
+
+  # ── Vue sources ──────────────────────────────────────────────────────
+  "$route.params":          { type: "url", desc: "Vue Router URL params" }
+  "$route.query":           { type: "url", desc: "Vue Router query params" }
+  "this.$route":            { type: "url", desc: "Vue Router object" }
+  "route.params":           { type: "url", desc: "Vue 3 Router params" }
+  "route.query":            { type: "url", desc: "Vue 3 Router query" }
+
+  # ── Angular sources ─────────────────────────────────────────────────
+  "ActivatedRoute":         { type: "url", desc: "Angular route params" }
+  "queryParams":            { type: "url", desc: "Angular query params" }
+  "paramMap.get":           { type: "url", desc: "Angular param map" }
+  "snapshot.params":        { type: "url", desc: "Angular route snapshot params" }
+
+  # ── Server-side inputs (Node.js / Express / Koa / Lambda) ──────────
+  "req.body":               { type: "user_input", desc: "Express request body" }
+  "req.query":              { type: "user_input", desc: "Express query params" }
+  "req.params":             { type: "user_input", desc: "Express route params" }
+  "req.headers":            { type: "user_input", desc: "Express headers" }
+  "request.body":           { type: "user_input", desc: "Request body" }
+  "request.query":          { type: "user_input", desc: "Request query params" }
+  "request.params":         { type: "user_input", desc: "Request route params" }
+  "ctx.request.body":       { type: "user_input", desc: "Koa request body" }
+  "ctx.query":              { type: "user_input", desc: "Koa query params" }
+  "ctx.params":             { type: "user_input", desc: "Koa route params" }
+  "event.body":             { type: "user_input", desc: "AWS Lambda body" }
+  "event.queryStringParameters": { type: "user_input", desc: "AWS Lambda query params" }
+  "process.argv":           { type: "user_input", desc: "Command line arguments" }
+  "process.env":            { type: "user_input", desc: "Environment variables" }
+
+  # ── Electron sources ─────────────────────────────────────────────────
+  "ipcRenderer.on":         { type: "user_input", desc: "Electron IPC receiver" }
+  "ipcRenderer.invoke":     { type: "user_input", desc: "Electron IPC invoke" }
+  "ipcMain.on":             { type: "user_input", desc: "Electron IPC main handler" }
+  "clipboard.readText":     { type: "user_input", desc: "Electron clipboard content" }
+  "nativeImage.createFrom":  { type: "user_input", desc: "Electron native image" }
+  "desktopCapturer.getSources": { type: "user_input", desc: "Electron screen capture" }
+
+  # ── React Native sources ─────────────────────────────────────────────
+  "AsyncStorage.getItem":   { type: "storage", desc: "React Native AsyncStorage" }
+  "Linking.getInitialURL":  { type: "url", desc: "React Native deep link URL" }
+  "NativeModules":          { type: "user_input", desc: "React Native native bridge" }
+
+  # ── Event target sources ─────────────────────────────────────────────
+  "e.target.value":         { type: "dom", desc: "Event target value" }
+  "event.target.value":     { type: "dom", desc: "Event target value" }
+  "e.target.innerHTML":     { type: "dom", desc: "Event target innerHTML" }
+  "e.target.textContent":   { type: "dom", desc: "Event target textContent" }
+
+  # ── Zip Slip sources ────────────────────────────────────────────────
+  "entry.path":             { type: "zip_entry", desc: "Archive entry path" }
+  "entry.fileName":         { type: "zip_entry", desc: "Archive entry file name" }
+  "zipEntry.name":          { type: "zip_entry", desc: "Archive entry name" }
+  "zipEntry.path":          { type: "zip_entry", desc: "Archive entry path" }
+  "obj.name":               { type: "zip_entry", desc: "Generic entry name" }
+
+  # ── Taint propagators (return tainted values) ───────────────────────
+  "URLSearchParams.get":    { type: "url", desc: "URLSearchParams.get()" }
+  "params.get":             { type: "url", desc: "URLSearchParams instance .get()" }
+  "searchParams.get":       { type: "url", desc: "URLSearchParams instance .get()" }
+  ".substring":             { type: "url", desc: "String.substring() preserves taint" }
+  ".slice":                 { type: "url", desc: "String.slice() preserves taint" }
+  ".split":                 { type: "url", desc: "String.split() preserves taint" }
+  ".substr":                { type: "url", desc: "String.substr() preserves taint" }
+  ".trim":                  { type: "url", desc: "String.trim() preserves taint" }
+  ".toLowerCase":           { type: "url", desc: "String.toLowerCase() preserves taint" }
+  ".toUpperCase":           { type: "url", desc: "String.toUpperCase() preserves taint" }
+  ".join":                  { type: "url", desc: "Array.join() preserves taint" }
+  ".concat":                { type: "url", desc: "String/Array.concat() preserves taint" }
+  "Object.values":          { type: "url", desc: "Object.values() preserves taint" }
+  "Object.keys":            { type: "url", desc: "Object.keys() preserves taint" }
+  "JSON.stringify":         { type: "url", desc: "JSON.stringify() preserves taint" }
+  ".toString":              { type: "url", desc: "toString() preserves taint" }
+  ".valueOf":               { type: "url", desc: "valueOf() preserves taint" }
+  "decodeURIComponent":     { type: "url", desc: "decodeURIComponent() preserves taint" }
+  "decodeURI":              { type: "url", desc: "decodeURI() preserves taint" }
+  "JSON.parse":              { type: "url", desc: "JSON.parse() preserves taint" }
+  ".replace":               { type: "url", desc: "String.replace() preserves taint" }
+  ".match":                 { type: "url", desc: "String.match() preserves taint" }
+  "Array.from":             { type: "url", desc: "Array.from() preserves taint" }
+  "Object.entries":         { type: "url", desc: "Object.entries() preserves taint" }
+  "Object.assign":          { type: "url", desc: "Object.assign() preserves taint" }
+  ".filter":                { type: "url", desc: "Array.filter() preserves taint" }
+  ".map":                   { type: "url", desc: "Array.map() preserves taint" }
+  ".reduce":                { type: "url", desc: "Array.reduce() preserves taint" }
+  ".flat":                  { type: "url", desc: "Array.flat() preserves taint" }
+  ".flatMap":               { type: "url", desc: "Array.flatMap() preserves taint" }
+
+  # ── Additional URL/Location sources ──────────────────────────────────
+  "window.location":        { type: "url", desc: "Full window.location object" }
+  "location.origin":        { type: "url", desc: "URL origin" }
+  "location.host":          { type: "url", desc: "URL host" }
+  "location.port":          { type: "url", desc: "URL port" }
+  "location.protocol":      { type: "url", desc: "URL protocol" }
+  "location.hostname":      { type: "url", desc: "URL hostname" }
+  "history.state":          { type: "url", desc: "Browser history state object" }
+  "document.baseURI":       { type: "url", desc: "Document base URI" }
+
+  # ── Messaging / Event sources ────────────────────────────────────────
+  "MessageEvent.data":      { type: "postmessage", desc: "MessageEvent data property" }
+  "postMessage.data":       { type: "postmessage", desc: "PostMessage data" }
+  "BroadcastChannel.message": { type: "postmessage", desc: "BroadcastChannel message" }
+  "WebSocket.onmessage":    { type: "network", desc: "WebSocket message data" }
+  "EventSource.onmessage":  { type: "network", desc: "Server-Sent Event data" }
+  "CustomEvent.detail":     { type: "postmessage", desc: "CustomEvent detail field" }
+  "MessagePort.onmessage":  { type: "postmessage", desc: "MessagePort message data" }
+
+  # ── Network response sources ─────────────────────────────────────────
+  "XMLHttpRequest.responseText": { type: "network", desc: "XHR response text" }
+  "XMLHttpRequest.response": { type: "network", desc: "XHR response body" }
+  "XMLHttpRequest.responseXML": { type: "network", desc: "XHR XML response" }
+  "Response.text":          { type: "network", desc: "Fetch Response.text()" }
+  "Response.json":          { type: "network", desc: "Fetch Response.json()" }
+  "Response.arrayBuffer":   { type: "network", desc: "Fetch Response.arrayBuffer()" }
+  "$.ajax":                 { type: "network", desc: "jQuery AJAX response" }
+  "$.get":                  { type: "network", desc: "jQuery GET response" }
+  "$.post":                 { type: "network", desc: "jQuery POST response" }
+  "$.getJSON":              { type: "network", desc: "jQuery getJSON response" }
+
+  # ── IndexedDB / Cache API sources ────────────────────────────────────
+  "indexedDB.get":          { type: "storage", desc: "IndexedDB get request" }
+  "indexedDB.open":         { type: "storage", desc: "IndexedDB open request" }
+  "indexedDB.getAll":       { type: "storage", desc: "IndexedDB getAll request" }
+  "caches.match":           { type: "storage", desc: "Cache API match response" }
+  "caches.open":            { type: "storage", desc: "Cache API open" }
+
+  # ── Browser API sources ──────────────────────────────────────────────
+  "navigator.userAgent":    { type: "browser", desc: "Browser user agent string" }
+  "navigator.platform":     { type: "browser", desc: "Browser platform string" }
+  "navigator.language":     { type: "browser", desc: "Browser language" }
+  "navigator.languages":    { type: "browser", desc: "Browser languages array" }
+  "navigator.clipboard.readText": { type: "browser", desc: "Clipboard text content" }
+  "navigator.clipboard.read": { type: "browser", desc: "Clipboard content" }
+  "screen.width":           { type: "browser", desc: "Screen width" }
+  "screen.height":          { type: "browser", desc: "Screen height" }
+  "navigator.geolocation":  { type: "browser", desc: "Geolocation data" }
+  "Notification.permission": { type: "browser", desc: "Notification permission state" }
+
+  # ── User input sources ───────────────────────────────────────────────
+  "input.value":            { type: "user_input", desc: "Input element value" }
+  "textarea.value":         { type: "user_input", desc: "Textarea element value" }
+  "select.value":           { type: "user_input", desc: "Select element value" }
+  "contenteditable.innerHTML": { type: "user_input", desc: "ContentEditable HTML" }
+  "contenteditable.innerText": { type: "user_input", desc: "ContentEditable text" }
+  "prompt":                 { type: "user_input", desc: "Browser prompt() input" }
+  "FileReader.result":      { type: "user_input", desc: "FileReader result data" }
+  "DataTransfer.getData":   { type: "user_input", desc: "Drag-and-drop / paste data" }
+  "ClipboardEvent.clipboardData": { type: "user_input", desc: "Clipboard event data" }
+
+  # ── URL parsing sources ──────────────────────────────────────────────
+  "URLSearchParams.getAll": { type: "url", desc: "URLSearchParams.getAll()" }
+  "URL.searchParams":       { type: "url", desc: "URL.searchParams object" }
+  "URL.hash":               { type: "url", desc: "URL hash fragment" }
+  "URL.pathname":           { type: "url", desc: "URL pathname" }
+  "URL.hostname":           { type: "url", desc: "URL hostname" }
+
+  # ── Extension / Worker sources ───────────────────────────────────────
+  "chrome.runtime.sendMessage": { type: "extension", desc: "Chrome extension message" }
+  "browser.runtime.sendMessage": { type: "extension", desc: "Firefox extension message" }
+  "chrome.runtime.onMessage": { type: "extension", desc: "Chrome extension message listener" }
+  "chrome.storage.local.get": { type: "extension", desc: "Chrome extension local storage" }
+  "chrome.storage.sync.get": { type: "extension", desc: "Chrome extension sync storage" }
+  "importScripts":          { type: "worker", desc: "Worker importScripts" }
+  "self.onmessage":         { type: "worker", desc: "Worker message handler" }
+
+  # ── Module / Dynamic import sources ──────────────────────────────────
+  "import":                 { type: "module", desc: "Dynamic import() expression" }
+  "require":                { type: "module", desc: "CommonJS require()" }
+  "module.exports":         { type: "module", desc: "CommonJS module.exports" }
+
+  # ── Additional explicit window.location variants ─────────────────────
+  "window.location.href":   { type: "url", desc: "Full URL via window.location.href" }
+  "window.location.search": { type: "url", desc: "Query string via window.location.search" }
+  "window.location.hash":   { type: "url", desc: "Hash fragment via window.location.hash" }
+  "window.location.pathname": { type: "url", desc: "URL path via window.location.pathname" }
+
+  # ── Fetch / Axios response sources ───────────────────────────────────
+  "fetch.then.text":        { type: "network", desc: "Fetch response text" }
+  "fetch.then.json":        { type: "network", desc: "Fetch response JSON" }
+  "axios.get":              { type: "network", desc: "Axios GET response data" }
+  "axios.post":             { type: "network", desc: "Axios POST response data" }
+
+
+taint_sinks:
+  # ── XSS sinks — Core DOM ────────────────────────────────────────────
+  "innerHTML":              { category: "xss", desc: "Direct HTML injection" }
+  "outerHTML":              { category: "xss", desc: "Direct HTML injection" }
+  "document.write":         { category: "xss", desc: "Document write" }
+  "document.writeln":       { category: "xss", desc: "Document writeln" }
+  "insertAdjacentHTML":     { category: "xss", desc: "Adjacent HTML injection" }
+  "setAttribute":           { category: "xss", desc: "setAttribute - can inject javascript: URIs" }
+  "srcdoc":                 { category: "xss", desc: "iframe srcdoc attribute injection" }
+  "execScript":             { category: "xss", desc: "IE legacy execScript" }
+  "document.domain":        { category: "xss", desc: "document.domain SOP bypass" }
+
+  # ── Eval sinks ──────────────────────────────────────────────────────
+  "eval":                   { category: "eval", desc: "Code execution via eval" }
+  "Function":               { category: "eval", desc: "Code execution via Function constructor" }
+  "new Function":           { category: "eval", desc: "Code execution via new Function()" }
+  "setTimeout":             { category: "eval", desc: "Potential code execution (string arg)" }
+  "setInterval":            { category: "eval", desc: "Potential code execution (string arg)" }
+
+  # ── Redirect sinks ──────────────────────────────────────────────────
+  "location.href":          { category: "redirect", desc: "Open redirect" }
+  "location.assign":        { category: "redirect", desc: "Open redirect" }
+  "location.replace":       { category: "redirect", desc: "Open redirect" }
+  "window.open":            { category: "redirect", desc: "Open redirect" }
+
+  # ── jQuery sinks ────────────────────────────────────────────────────
+  "$.html":                 { category: "xss", desc: "jQuery HTML injection" }
+  "jQuery.html":            { category: "xss", desc: "jQuery HTML injection" }
+  ".html":                  { category: "xss", desc: "jQuery HTML injection" }
+  "$.append":               { category: "xss", desc: "jQuery append injection" }
+  "jQuery.append":          { category: "xss", desc: "jQuery append injection" }
+  ".append":                { category: "xss", desc: "jQuery append injection" }
+  "$.prepend":              { category: "xss", desc: "jQuery .prepend()" }
+  "jQuery.prepend":         { category: "xss", desc: "jQuery .prepend()" }
+  "$.wrap":                 { category: "xss", desc: "jQuery .wrap()" }
+  "jQuery.wrap":            { category: "xss", desc: "jQuery .wrap()" }
+  "$.replaceWith":          { category: "xss", desc: "jQuery .replaceWith()" }
+  "jQuery.replaceWith":     { category: "xss", desc: "jQuery .replaceWith()" }
+  "$":                      { category: "xss", desc: "jQuery global selector" }
+  "jQuery":                 { category: "xss", desc: "jQuery global selector" }
+
+  # ── React sinks ─────────────────────────────────────────────────────
+  "dangerouslySetInnerHTML": { category: "xss", desc: "React dangerouslySetInnerHTML CRITICAL" }
+  "__html":                 { category: "xss", desc: "React dangerouslySetInnerHTML value" }
+  "ref.current.innerHTML":  { category: "xss", desc: "React ref DOM innerHTML" }
+  "ref.current.outerHTML":  { category: "xss", desc: "React ref DOM outerHTML" }
+  "createRef":              { category: "dom_manipulation", desc: "React createRef" }
+  "useRef":                 { category: "dom_manipulation", desc: "React useRef" }
+  "WebView.injectJavaScript": { category: "xss", desc: "React Native WebView injection" }
+  "injectedJavaScript":     { category: "xss", desc: "React Native injected script" }
+
+  # ── JSX javascript: URI sinks ───────────────────────────────────────
+  "href=\"javascript:":     { category: "xss", desc: "JSX javascript: URI in href" }
+  "href='javascript:":      { category: "xss", desc: "JSX javascript: URI in href" }
+  "href={`javascript:":     { category: "xss", desc: "JSX javascript: template in href" }
+  "src=\"javascript:":      { category: "xss", desc: "JSX javascript: URI in src" }
+  "src='javascript:":       { category: "xss", desc: "JSX javascript: URI in src" }
+  "src={`javascript:":      { category: "xss", desc: "JSX javascript: template in src" }
+
+  # ── DOM element script sinks ────────────────────────────────────────
+  "script.src":             { category: "xss", desc: "Script Source Assignment" }
+  "script.text":            { category: "xss", desc: "Script Text Assignment" }
+  "script.textContent":     { category: "xss", desc: "Script Content Assignment" }
+  "script.innerHTML":       { category: "xss", desc: "Script HTML Assignment" }
+
+  # ── Vue sinks ───────────────────────────────────────────────────────
+  "v-html":                 { category: "xss", desc: "Vue v-html directive (raw HTML)" }
+  "Vue.compile":            { category: "template_injection", desc: "Vue template compilation" }
+
+  # ── Angular sinks ───────────────────────────────────────────────────
+  "[innerHTML]":            { category: "xss", desc: "Angular innerHTML binding" }
+  "bypassSecurityTrustHtml": { category: "sanitizer_bypass", desc: "Angular HTML bypass CRITICAL" }
+  "bypassSecurityTrustScript": { category: "sanitizer_bypass", desc: "Angular script bypass CRITICAL" }
+  "bypassSecurityTrustUrl": { category: "sanitizer_bypass", desc: "Angular URL bypass" }
+  "bypassSecurityTrustResourceUrl": { category: "sanitizer_bypass", desc: "Angular resource URL bypass" }
+  "bypassSecurityTrustStyle": { category: "sanitizer_bypass", desc: "Angular style bypass" }
+  "nativeElement.innerHTML": { category: "xss", desc: "Angular nativeElement bypass" }
+
+  # ── Svelte sinks ────────────────────────────────────────────────────
+  "@html":                  { category: "xss", desc: "Svelte @html directive (raw HTML)" }
+
+  # ── Command injection ───────────────────────────────────────────────
+  "child_process.exec":     { category: "command_injection", desc: "child_process.exec" }
+  "child_process.execSync": { category: "command_injection", desc: "child_process.execSync" }
+  "child_process.spawn":    { category: "command_injection", desc: "child_process.spawn" }
+  "child_process.spawnSync": { category: "command_injection", desc: "child_process.spawnSync" }
+  "child_process.execFile": { category: "command_injection", desc: "child_process.execFile" }
+  "exec":                   { category: "command_injection", desc: "exec" }
+  "execSync":               { category: "command_injection", desc: "execSync" }
+  "spawn":                  { category: "command_injection", desc: "spawn" }
+  "spawnSync":              { category: "command_injection", desc: "spawnSync" }
+
+  # ── Code execution (SSJI) ───────────────────────────────────────────
+  "vm.runInContext":        { category: "code_execution", desc: "vm.runInContext" }
+  "vm.runInNewContext":     { category: "code_execution", desc: "vm.runInNewContext" }
+  "vm.runInThisContext":    { category: "code_execution", desc: "vm.runInThisContext" }
+  "vm.compileFunction":    { category: "code_execution", desc: "vm.compileFunction" }
+
+  # ── Template injection ──────────────────────────────────────────────
+  "ejs.render":             { category: "template_injection", desc: "EJS Template Injection" }
+  "ejs.compile":            { category: "template_injection", desc: "EJS Template Injection" }
+  "pug.render":             { category: "template_injection", desc: "Pug Template Injection" }
+  "pug.renderFile":         { category: "template_injection", desc: "Pug Template Injection" }
+  "jade.render":            { category: "template_injection", desc: "Jade Template Injection" }
+  "jade.renderFile":        { category: "template_injection", desc: "Jade Template Injection" }
+  "handlebars.compile":     { category: "template_injection", desc: "Handlebars Template Injection" }
+  "nunjucks.renderString":  { category: "template_injection", desc: "Nunjucks Template Injection" }
+  "mustache.render":        { category: "template_injection", desc: "Mustache Template Injection" }
+  "lodash.template":        { category: "template_injection", desc: "Lodash Template Injection" }
+  "_.template":             { category: "template_injection", desc: "Lodash Template Injection" }
+  "doT.template":           { category: "template_injection", desc: "doT Template Injection" }
+
+  # ── Dynamic module loading ──────────────────────────────────────────
+  "require":                { category: "module_loading", desc: "Dynamic require" }
+  "import":                 { category: "module_loading", desc: "Dynamic import" }
+  "require.resolve":        { category: "module_loading", desc: "Dynamic require.resolve" }
+
+  # ── Path traversal / File ops ───────────────────────────────────────
+  "fs.readFile":            { category: "path_traversal", desc: "fs.readFile" }
+  "fs.readFileSync":        { category: "path_traversal", desc: "fs.readFileSync" }
+  "fs.createReadStream":    { category: "path_traversal", desc: "fs.createReadStream" }
+  "fs.writeFile":           { category: "path_traversal", desc: "File Write" }
+  "fs.writeFileSync":       { category: "path_traversal", desc: "File Write" }
+  "fs.createWriteStream":   { category: "path_traversal", desc: "File Write" }
+  "fs.promises.readFile":   { category: "path_traversal", desc: "fs.promises.readFile" }
+  "res.sendFile":           { category: "path_traversal", desc: "res.sendFile" }
+  "res.download":           { category: "path_traversal", desc: "res.download" }
+
+  # ── SQL injection ───────────────────────────────────────────────────
+  "query":                  { category: "sql_injection", desc: "Potential SQL Injection via query()" }
+  "execute":                { category: "sql_injection", desc: "Potential SQL Injection via execute()" }
+  "sequelize.query":        { category: "sql_injection", desc: "sequelize.query" }
+  "pool.query":             { category: "sql_injection", desc: "pool.query" }
+  "client.query":           { category: "sql_injection", desc: "client.query" }
+
+  # ── NoSQL injection ─────────────────────────────────────────────────
+  "find":                   { category: "nosql_injection", desc: "find()" }
+  "findOne":                { category: "nosql_injection", desc: "findOne()" }
+  "findById":               { category: "nosql_injection", desc: "findById()" }
+  "update":                 { category: "nosql_injection", desc: "update()" }
+  "updateOne":              { category: "nosql_injection", desc: "updateOne()" }
+  "updateMany":             { category: "nosql_injection", desc: "updateMany()" }
+  "delete":                 { category: "nosql_injection", desc: "delete()" }
+  "deleteOne":              { category: "nosql_injection", desc: "deleteOne()" }
+  "deleteMany":             { category: "nosql_injection", desc: "deleteMany()" }
+  "findOneAndDelete":       { category: "nosql_injection", desc: "findOneAndDelete()" }
+  "findOneAndUpdate":       { category: "nosql_injection", desc: "findOneAndUpdate()" }
+  "aggregate":              { category: "nosql_injection", desc: "aggregate()" }
+  "replaceOne":             { category: "nosql_injection", desc: "replaceOne()" }
+
+  # ── HTTP header injection ───────────────────────────────────────────
+  "res.setHeader":          { category: "header_injection", desc: "HTTP Header Injection" }
+  "res.writeHead":          { category: "header_injection", desc: "HTTP Header Injection" }
+
+  # ── CSS injection sinks ─────────────────────────────────────────────
+  ".style":                  { category: "css_injection", desc: "CSS style property injection" }
+  "style.cssText":           { category: "css_injection", desc: "CSS cssText injection" }
+  "style.backgroundImage":   { category: "css_injection", desc: "CSS background image injection" }
+  "style.backgroundColor":  { category: "css_injection", desc: "CSS background color injection" }
+  "style.color":            { category: "css_injection", desc: "CSS color injection" }
+  "style.border":           { category: "css_injection", desc: "CSS border injection" }
+  "style.content":          { category: "css_injection", desc: "CSS content injection" }
+  "className":              { category: "css_injection", desc: "CSS class name injection" }
+  "setAttribute":           { category: "css_injection", desc: "setAttribute style injection" }
+  "CSSStyleSheet.insertRule": { category: "css_injection", desc: "CSS rule injection" }
+  "styleSheet.addRule":     { category: "css_injection", desc: "CSS rule injection" }
+  "setProperty":            { category: "css_injection", desc: "CSS setProperty injection" }
+
+  # ── Storage PII sinks ───────────────────────────────────────────────
+  "localStorage.setItem":    { category: "pii_storage", desc: "Local storage PII exposure" }
+  "sessionStorage.setItem":  { category: "pii_storage", desc: "Session storage PII exposure" }
+  "localStorage":            { category: "pii_storage", desc: "Local storage assignment" }
+  "sessionStorage":          { category: "pii_storage", desc: "Session storage assignment" }
+  "document.cookie":         { category: "pii_storage", desc: "Cookie PII exposure" }
+
+  # ── SSRF ─────────────────────────────────────────────────────────────
+  "fetch":                  { category: "ssrf", desc: "Potential SSRF via fetch()" }
+  "axios.get":              { category: "ssrf", desc: "Potential SSRF via axios.get()" }
+  "axios.post":             { category: "ssrf", desc: "Potential SSRF via axios.post()" }
+  "axios.request":          { category: "ssrf", desc: "Potential SSRF via axios.request()" }
+  "axios":                  { category: "ssrf", desc: "Potential SSRF via axios()" }
+  "http.get":               { category: "ssrf", desc: "Potential SSRF via http.get()" }
+  "http.request":           { category: "ssrf", desc: "Potential SSRF via http.request()" }
+  "https.get":              { category: "ssrf", desc: "Potential SSRF via https.get()" }
+  "https.request":          { category: "ssrf", desc: "Potential SSRF via https.request()" }
+  "request":                { category: "ssrf", desc: "Potential SSRF via request()" }
+  "XMLHttpRequest.open":    { category: "ssrf", desc: "Potential SSRF via XHR.open()" }
+
+  # ── Deserialization / XXE ────────────────────────────────────────────
+  "serialize.unserialize":  { category: "deserialization", desc: "node-serialize" }
+  "libxml.parseXml":        { category: "xxe", desc: "XXE via libxmljs" }
+  "libxmljs.parseXml":      { category: "xxe", desc: "XXE via libxmljs" }
+  "xml2js.parseString":     { category: "xxe", desc: "XXE via xml2js" }
+  "DOMParser.parseFromString": { category: "xxe", desc: "XXE via DOMParser" }
+  "xmldom.parseFromString":  { category: "xxe", desc: "XXE via xmldom" }
+  "sax.parser":             { category: "xxe", desc: "XXE via sax" }
+  "expat.Parser":           { category: "xxe", desc: "XXE via expat" }
+
+  # ── LDAP / XPath / Sandbox ──────────────────────────────────────────
+  "ldap.search":            { category: "ldap_injection", desc: "LDAP Injection" }
+  "xpath.select":           { category: "xpath_injection", desc: "XPath Injection" }
+  "NodeVM":                 { category: "sandbox_escape", desc: "VM2 Sandbox Escape" }
+  "VM":                     { category: "sandbox_escape", desc: "VM2 Sandbox Escape" }
+
+  # ── Prototype Pollution sinks ────────────────────────────────────────
+  "__proto__":              { category: "prototype_pollution", desc: "Prototype assignment via __proto__" }
+  "constructor.prototype":  { category: "prototype_pollution", desc: "Prototype assignment via constructor" }
+  "Object.defineProperty":  { category: "prototype_pollution", desc: "Property definition on prototype" }
+
+  # ── Electron / Desktop sinks ─────────────────────────────────────────
+  "shell.openExternal":     { category: "rce", desc: "Electron shell.openExternal - open arbitrary URLs/apps" }
+  "opn":                    { category: "rce", desc: "Node open module" }
+  "open":                   { category: "rce", desc: "Node open module" }
+  "ipcRenderer.send":       { category: "ipc_leak", desc: "Electron IPC send" }
+  "ipcRenderer.sendSync":   { category: "ipc_leak", desc: "Electron IPC sendSync" }
+  "ipcRenderer.invoke":     { category: "ipc_leak", desc: "Electron IPC invoke" }
+  "nodeIntegration":        { category: "config", desc: "Electron nodeIntegration flag" }
+  "contextIsolation":       { category: "config", desc: "Electron contextIsolation flag" }
+  "webSecurity":            { category: "config", desc: "Electron webSecurity flag" }
+  "allowRunningInsecureContent": { category: "config", desc: "Electron insecure content flag" }
+
+  # ── React Native sinks ───────────────────────────────────────────────
+  "Linking.openURL":        { category: "redirect", desc: "React Native deep link open" }
+  "WebView.source":         { category: "xss", desc: "React Native WebView source" }
+
+  # ── Additional SQL sinks ─────────────────────────────────────────────
+  "knex.raw":               { category: "sql_injection", desc: "Knex raw SQL query" }
+  "knex.whereRaw":          { category: "sql_injection", desc: "Knex whereRaw" }
+  "prisma.$queryRaw":       { category: "sql_injection", desc: "Prisma raw query" }
+  "prisma.$executeRaw":     { category: "sql_injection", desc: "Prisma raw execute" }
+
+  # ── Additional NoSQL sinks ───────────────────────────────────────────
+  "$where":                 { category: "nosql_injection", desc: "MongoDB $where operator" }
+  "$regex":                 { category: "nosql_injection", desc: "MongoDB $regex operator" }
+  "mapReduce":              { category: "nosql_injection", desc: "MongoDB mapReduce" }
+
+  # ── Additional SSRF sinks ────────────────────────────────────────────
+  "needle":                 { category: "ssrf", desc: "Needle HTTP library" }
+  "got":                    { category: "ssrf", desc: "Got HTTP library" }
+  "superagent":             { category: "ssrf", desc: "Superagent HTTP library" }
+  "node-fetch":             { category: "ssrf", desc: "Node-fetch library" }
+  "undici.fetch":           { category: "ssrf", desc: "Undici fetch" }
+  "urllib.request":         { category: "ssrf", desc: "urllib request" }
+
+  # ── DOM element sinks ────────────────────────────────────────────────
+  "iframe.src":             { category: "xss", desc: "iframe src injection" }
+  "iframe.srcdoc":          { category: "xss", desc: "iframe srcdoc injection" }
+  "object.data":            { category: "xss", desc: "object data injection" }
+  "embed.src":              { category: "xss", desc: "embed src injection" }
+  "link.href":              { category: "xss", desc: "link href injection" }
+  "base.href":              { category: "xss", desc: "base href override" }
+  "form.action":            { category: "xss", desc: "form action injection" }
+  "button.formAction":      { category: "xss", desc: "button formAction injection" }
+  "setAttributeNS":         { category: "xss", desc: "setAttributeNS - namespace attribute injection" }
+  "dataset":                { category: "xss", desc: "Element dataset property injection" }
+  "createContextualFragment": { category: "xss", desc: "Range.createContextualFragment()" }
+  "DOMParser.parseFromString": { category: "xss", desc: "DOMParser parseFromString" }
+
+  # ── WebAssembly sinks ────────────────────────────────────────────────
+  "WebAssembly.compile":    { category: "code_execution", desc: "WebAssembly compile" }
+  "WebAssembly.instantiate": { category: "code_execution", desc: "WebAssembly instantiate" }
+  "WebAssembly.compileStreaming": { category: "code_execution", desc: "WebAssembly streaming compile" }
+
+  # ── Network request sinks ────────────────────────────────────────────
+  "XMLHttpRequest.send":    { category: "ssrf", desc: "XHR send() with tainted body" }
+  "WebSocket":              { category: "ssrf", desc: "WebSocket connection to tainted URL" }
+  "EventSource":            { category: "ssrf", desc: "SSE connection to tainted URL" }
+  "navigator.sendBeacon":   { category: "ssrf", desc: "Beacon API with tainted URL" }
+
+  # ── Storage sinks ────────────────────────────────────────────────────
+  "localStorage.setItem":   { category: "storage_injection", desc: "localStorage write" }
+  "sessionStorage.setItem": { category: "storage_injection", desc: "sessionStorage write" }
+  "indexedDB.put":          { category: "storage_injection", desc: "IndexedDB put" }
+  "indexedDB.add":          { category: "storage_injection", desc: "IndexedDB add" }
+  "document.cookie":        { category: "storage_injection", desc: "Cookie manipulation" }
+
+  # ── Navigation / History sinks ───────────────────────────────────────
+  "history.pushState":      { category: "redirect", desc: "History pushState manipulation" }
+  "history.replaceState":   { category: "redirect", desc: "History replaceState manipulation" }
+  "navigation.navigate":    { category: "redirect", desc: "Navigation API redirect" }
+
+  # ── Worker / ServiceWorker sinks ─────────────────────────────────────
+  "Worker":                 { category: "code_execution", desc: "Worker with tainted URL" }
+  "SharedWorker":           { category: "code_execution", desc: "SharedWorker with tainted URL" }
+  "ServiceWorker.register": { category: "code_execution", desc: "ServiceWorker registration" }
+  "importScripts":          { category: "code_execution", desc: "Worker importScripts" }
+
+  # ── Clipboard / PostMessage sinks ────────────────────────────────────
+  "navigator.clipboard.writeText": { category: "data_exfil", desc: "Clipboard write" }
+  "postMessage":            { category: "postmessage", desc: "Window.postMessage()" }
+
+  # ── File system sinks (Node.js) ──────────────────────────────────────
+  "fs.unlinkSync":          { category: "path_traversal", desc: "File delete" }
+  "fs.unlink":              { category: "path_traversal", desc: "File delete (async)" }
+  "fs.rmdirSync":           { category: "path_traversal", desc: "Directory remove" }
+  "fs.rmdir":               { category: "path_traversal", desc: "Directory remove (async)" }
+  "fs.chmodSync":           { category: "path_traversal", desc: "File permission change" }
+  "fs.chmod":               { category: "path_traversal", desc: "File permission change (async)" }
+  "fs.renameSync":          { category: "path_traversal", desc: "File rename" }
+  "fs.rename":              { category: "path_traversal", desc: "File rename (async)" }
+  "fs.copyFileSync":        { category: "path_traversal", desc: "File copy" }
+  "fs.copyFile":            { category: "path_traversal", desc: "File copy (async)" }
+  "fs.appendFileSync":      { category: "path_traversal", desc: "File append" }
+  "fs.appendFile":          { category: "path_traversal", desc: "File append (async)" }
+
+
+sanitizers:
+  "DOMPurify.sanitize":     { kind: "function" }
+  "DOMPurify":              { kind: "namespace" }
+  "sanitize":               { kind: "function" }
+  "sanitizeHTML":           { kind: "function" }
+  "escapeHtml":             { kind: "function" }
+  "escapeHTML":             { kind: "function" }
+  "htmlEscape":             { kind: "function" }
+  "encodeURIComponent":     { kind: "function" }
+  "encodeURI":              { kind: "function" }
+  "validator.escape":       { kind: "function" }
+  "xss":                    { kind: "function" }
+  "filterXSS":              { kind: "function" }
+  "he.encode":              { kind: "function" }
+  "_.escape":               { kind: "function" }
+  "htmlEntities.encode":    { kind: "function" }
+  "textContent":            { kind: "property" }
+  "innerText":              { kind: "property" }
+  "createTextNode":         { kind: "function" }
+  "sanitize-html":          { kind: "function" }
+  "JSON.stringify":          { kind: "function" }
+  "btoa":                    { kind: "function" }
+  "parseInt":                { kind: "function" }
+  "parseFloat":              { kind: "function" }
+  "Number":                  { kind: "function" }
+  "String.fromCharCode":     { kind: "function" }
+  "isNaN":                   { kind: "function" }
+  "isFinite":                { kind: "function" }
+  "striptags":               { kind: "function" }
+  "serialize-javascript":    { kind: "function" }
+  "Sanitizer.sanitize":      { kind: "function" }
+  "Sanitizer.sanitizeFor":   { kind: "function" }
+  "trustedTypes.createPolicy": { kind: "function" }
+  "helmet":                  { kind: "namespace" }
+  "csurf":                   { kind: "namespace" }
+  "cors":                    { kind: "namespace" }
+  "express-rate-limit":      { kind: "namespace" }
+  "validator.isEmail":       { kind: "function" }
+  "validator.isURL":         { kind: "function" }
+  "validator.isAlphanumeric": { kind: "function" }
+  "validator.whitelist":     { kind: "function" }
+  "path.basename":           { kind: "function" }
+  "path.normalize":          { kind: "function" }
+
+
+safe_receivers:
+  "append":
+    - FormData
+    - formData
+    - fd
+    - form
+    - data
+    - URLSearchParams
+    - searchParams
+    - urlParams
+    - params
+    - Headers
+    - headers
+    - myHeaders
+    - requestHeaders
+    - Array
+    - array
+    - arr
+    - list
+    - items
+    - results
+    - children
+  "set":
+    - FormData
+    - formData
+    - fd
+    - URLSearchParams
+    - searchParams
+    - Map
+    - map
+    - cache
+    - store
+    - Headers
+    - headers
+  "get":
+    - FormData
+    - formData
+    - fd
+    - URLSearchParams
+    - searchParams
+    - Map
+    - map
+    - cache
+    - store
+    - Headers
+    - headers
+  "delete":
+    - FormData
+    - formData
+    - URLSearchParams
+    - searchParams
+    - Map
+    - map
+    - Set
+    - set
+    - Headers
+    - headers
+  "has":
+    - FormData
+    - formData
+    - URLSearchParams
+    - searchParams
+    - Map
+    - map
+    - Set
+    - set
+    - Headers
+    - headers
+  "push":
+    - Array
+    - array
+    - arr
+    - list
+    - items
+    - results
+    - stack
+    - queue
+    - children
+    - elements
+    - nodes
+    - errors
+    - warnings
+    - messages
+    - logs
+    - entries
+  "pop":
+    - Array
+    - array
+    - arr
+    - list
+    - stack
+  "add":
+    - Set
+    - set
+    - seen
+    - visited
+    - unique
+  "prepend":
+    - FormData
+    - formData
+    - Array
+    - array
+  "html": []
+
+
+# ============================================================================
+# Extended Detection Categories
+# ============================================================================
+# These sections configure specialized detectors for specific vulnerability
+# classes. Each entry is a check pattern or indicator the scanner looks for.
+# ============================================================================
+
+# --------------------------------------------------------------------------
+# Risky API Usage
+# --------------------------------------------------------------------------
+# APIs that are dangerous when used with untrusted data or without guards.
+# Only APIs that are genuinely dangerous with untrusted data.
+# Generic APIs (addEventListener, Blob, Reflect) removed — they are not
+# security risks by themselves and add noise.
+risky_apis:
+  - dangerouslySetInnerHTML
+  - "v-html"                  # Vue directive
+  - "{@html}"                 # Svelte directive
+  - postMessage
+  - Worker
+  - "new Worker"
+  - SharedWorker
+  - importScripts
+  - BroadcastChannel
+  - MutationObserver
+  - Proxy
+  - document.execCommand
+  - Range.createContextualFragment
+  - URL.createObjectURL
+
+# --------------------------------------------------------------------------
+# PostMessage Security
+# --------------------------------------------------------------------------
+postmessage:
+  require_origin_check: true
+  banned_origins:
+    - "*"
+    - "null"
+    - "file://"
+  # event.origin === "null" is a known bypass via sandboxed iframes.
+  # Treat as HIGH risk, not low. Attackers use <iframe sandbox> to
+  # set origin to the string "null", bypassing naive checks.
+  null_origin_is_high_risk: true
+  null_origin_severity: "high"
+  checks:
+    - missing_origin_validation
+    - wildcard_target_origin
+    - data_used_in_sink_without_validation
+    - origin_spoofable_via_null
+    - nested_iframe_origin_bypass
+    - null_origin_comparison    # event.origin === "null" is a bypass
+
+# --------------------------------------------------------------------------
+# CORS Misconfiguration
+# --------------------------------------------------------------------------
+cors:
+  dangerous_patterns:
+    - "Access-Control-Allow-Origin: *"
+    - "Access-Control-Allow-Credentials: true"
+    - "Access-Control-Expose-Headers: *"
+    # Most common real-world CORS bug: server reflects request Origin header
+    # back as ACAO value while also setting credentials: true.
+    - "Access-Control-Allow-Origin: {request_origin}"
+  checks:
+    - acao_wildcard_with_credentials
+    - acao_reflects_origin
+    - acao_reflects_origin_with_credentials  # NEW: The #1 real CORS misconfiguration
+    - acao_null_allowed
+    - missing_preflight
+    - overly_permissive_methods
+    - overly_permissive_headers
+    - acao_regex_bypass
+
+# --------------------------------------------------------------------------
+# Prototype Pollution
+# --------------------------------------------------------------------------
+prototype:
+  dangerous_patterns:
+    - "Object.prototype"
+    - "__proto__"
+    - "constructor.prototype"
+    - "Array.prototype"
+    - "Function.prototype"
+    - "String.prototype"
+    - "Number.prototype"
+  # CRITICAL: require proven taint flow. Pattern a[b]=c alone causes many FPs.
+  # Fire only when: user_input → Object.assign target / merge / extend
+  require_taint_source: true
+  taint_sources_required:
+    - "req.body"
+    - "req.query"
+    - "req.params"
+    - "JSON.parse"
+    - "event.data"
+    - "location.search"
+    - "location.hash"
+    - "URLSearchParams"
+  checks:
+    - recursive_merge_without_guard
+    - deep_clone_without_guard
+    - bracket_notation_with_user_input
+    - object_assign_with_user_input
+    - lodash_merge
+    - lodash_defaultsDeep
+    - jquery_extend_deep
+    - json_parse_without_schema
+
+# --------------------------------------------------------------------------
+# ReDoS (Regular Expression Denial of Service)
+# --------------------------------------------------------------------------
+redos:
+  evil_patterns:
+    - "(a+)+"           # nested quantifiers
+    - "(.*)*"           # greedy nested star
+    - "(a|aa)+"         # ambiguous alternation
+    - "(x+x+)+"         # overlapping quantifiers
+    - "(a+){2,}"        # quantifier on quantifier
+    - "([a-zA-Z]+)*"    # character class with star
+  # CRITICAL: Only flag regexes constructed from user input.
+  # Hardcoded library regexes are NOT ReDoS vulnerabilities.
+  require_user_input_source: true    # new RegExp(userInput) only
+  checks:
+    - nested_quantifiers
+    - overlapping_alternation
+    - exponential_backtracking
+    - catastrophic_backtracking
+    - user_input_in_regex_constructor
+
+# --------------------------------------------------------------------------
+# JWT Security
+# --------------------------------------------------------------------------
+jwt:
+  dangerous_algorithms:
+    - "none"
+    - "HS256"           # when used with public key confusion
+  required_claims:
+    - exp
+    - aud
+    - iss
+    - iat
+    - nbf
+  # CRITICAL: Only flag JWT issues when the token comes from a user-controlled
+  # source (URL, localStorage, cookie, request header). Library code that
+  # hardcodes algorithm strings should NOT trigger these rules.
+  require_jwt_from_user_source: true
+  jwt_user_sources:
+    - "localStorage.getItem"
+    - "sessionStorage.getItem"
+    - "document.cookie"
+    - "location.search"
+    - "location.hash"
+    - "req.headers.authorization"
+    - "req.cookies"
+    - "URLSearchParams.get"
+    - "req.query.token"
+    - "req.body.token"
+  checks:
+    - algorithm_none_allowed
+    - missing_expiration
+    - missing_audience
+    - missing_issuer
+    - weak_secret_key
+    - token_in_url
+    - token_in_localStorage
+    - no_signature_verification
+    - jwk_injection
+    - kid_sql_injection
+    - kid_path_traversal
+
+# --------------------------------------------------------------------------
+# Supply Chain Security
+# --------------------------------------------------------------------------
+supply_chain:
+  checks:
+    - untrusted_npm_registry
+    - unlocked_dependencies
+    - npm_ci_not_used
+    - git_submodule_dependency
+    - tarball_install
+    - typosquatting_risk
+    - postinstall_script
+    - unpinned_cdn_version
+    - integrity_hash_missing
+    - deprecated_package_usage
+    - known_malicious_package
+
+# --------------------------------------------------------------------------
+# File System (Node.js)
+# --------------------------------------------------------------------------
+fs_operations:
+  dangerous_apis:
+    - fs.readFileSync
+    - fs.writeFileSync
+    - fs.unlinkSync
+    - fs.rmdirSync
+    - fs.chmodSync
+    - fs.readFile
+    - fs.writeFile
+    - fs.unlink
+    - fs.rmdir
+    - fs.chmod
+    - fs.rename
+    - fs.renameSync
+    - fs.copyFile
+    - fs.copyFileSync
+    - fs.appendFile
+    - fs.appendFileSync
+    - fs.mkdirSync
+    - fs.mkdir
+    - fs.createReadStream
+    - fs.createWriteStream
+    - path.join
+    - path.resolve
+    - path.normalize
+  checks:
+    - user_input_in_path
+    - path_traversal_dots
+    - no_path_sanitization
+    - symlink_following
+    - temp_file_race_condition
+
+# --------------------------------------------------------------------------
+# Weak Cryptography
+# --------------------------------------------------------------------------
+crypto:
+  weak_algorithms:
+    - md5
+    - sha1
+    - rc4
+    - des
+    - 3des
+  weak_random:
+    - Math.random
+    - Date.now
+    - new Date().getTime
+  checks:
+    - weak_hash_algorithm
+    - insecure_random_generator
+    - weak_key_size
+    - hardcoded_encryption_key
+    - hardcoded_iv
+    - ecb_mode_usage
+    - no_salt_in_hash
+    - pbkdf2_low_iterations
+    - crypto_subtle_misuse
+
+# --------------------------------------------------------------------------
+# Third-Party Script Risk
+# --------------------------------------------------------------------------
+third_party:
+  risky_domains:
+    - "cdn.jsdelivr.net"
+    - "unpkg.com"
+    - "cdnjs.cloudflare.com"
+    - "rawgit.com"
+    - "raw.githubusercontent.com"
+    - "pastebin.com"
+    - "gist.githubusercontent.com"
+  checks:
+    - inline_script_tag
+    - remote_script_eval
+    - no_subresource_integrity
+    - no_crossorigin_attribute
+    - dynamic_script_insertion
+    - script_from_user_input
+    - http_script_on_https_page
+    - missing_sri_on_third_party_script  # SRI: third-party <script> without integrity= attribute
+
+# --------------------------------------------------------------------------
+# Template Injection
+# --------------------------------------------------------------------------
+template:
+  dangerous_apis:
+    - Handlebars.compile
+    - Mustache.render
+    - ejs.render
+    - ejs.compile
+    - "_.template"
+    - doT.template
+    - pug.render
+    - pug.compile
+    - nunjucks.renderString
+    - jade.render
+    - Twig.twig
+    - marko.render
+    - art-template
+  checks:
+    - user_input_in_template
+    - unescaped_output
+    - server_side_template_injection
+    - client_side_template_injection
+    - angular_expression_injection
+
+# --------------------------------------------------------------------------
+# Hardcoded Secrets
+# --------------------------------------------------------------------------
+secrets:
+  patterns:
+    - apikey
+    - api_key
+    - apiKey
+    - API_KEY
+    - secret
+    - SECRET
+    - token
+    - TOKEN
+    - password
+    - PASSWORD
+    - passwd
+    - aws_access_key
+    - aws_secret_key
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY
+    - firebaseConfig
+    - FIREBASE_API_KEY
+    - GCP_API_KEY
+    - AZURE_KEY
+    - STRIPE_SECRET_KEY
+    - STRIPE_PUBLISHABLE_KEY
+    - GITHUB_TOKEN
+    - SLACK_TOKEN
+    - TWILIO_AUTH_TOKEN
+    - SENDGRID_API_KEY
+    - MAILGUN_API_KEY
+    - private_key
+    - PRIVATE_KEY
+    - client_secret
+    - CLIENT_SECRET
+    - database_url
+    - DATABASE_URL
+    - connection_string
+    - mongodb_uri
+    - MONGODB_URI
+  regex_patterns:
+    - "(?i)(api[_-]?key|secret|token|password|passwd|credentials?)\\s*[:=]\\s*['\"][^'\"]{8,}"
+    - "(?i)(aws|gcp|azure|stripe|github|slack)[_-]?(key|secret|token)\\s*[:=]\\s*['\"][^'\"]{8,}"
+    - "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}"   # JWT tokens
+    - "AKIA[0-9A-Z]{16}"                                # AWS Access Key
+    - "sk_live_[0-9a-zA-Z]{24,}"                        # Stripe live key
+    - "ghp_[0-9a-zA-Z]{36}"                             # GitHub PAT
+    - "xox[bpors]-[0-9]{10,13}-[0-9a-zA-Z]{10,}"       # Slack tokens
+    - "-----BEGIN (RSA |EC |DSA )?PRIVATE KEY-----"     # Private keys
+
+# --------------------------------------------------------------------------
+# GraphQL Security
+# --------------------------------------------------------------------------
+graphql:
+  sensitive_fields:
+    - password
+    - token
+    - apiKey
+    - secret
+    - ssn
+    - creditCard
+    - cvv
+  checks:
+    - introspection_enabled
+    - mutation_without_auth
+    - query_depth_unlimited
+    - query_cost_unlimited
+    - batch_query_allowed
+    - field_suggestion_enabled
+    - sensitive_field_exposed
+    - no_rate_limiting
+    - subscription_without_auth
+
+# --------------------------------------------------------------------------
+# IDOR (Insecure Direct Object Reference)
+# --------------------------------------------------------------------------
+idor:
+  suspicious_patterns:
+    - "/user/{id}"
+    - "/account/{id}"
+    - "/admin/{id}"
+    - "/invoice/{id}"
+    - "/order/{id}"
+    - "/profile/{id}"
+    - "/document/{id}"
+    - "/file/{id}"
+    - "/message/{id}"
+    - "/payment/{id}"
+    - "/transaction/{id}"
+    - "/api/v1/{resource}/{id}"
+  checks:
+    - sequential_id_usage
+    - no_ownership_check
+    - id_from_url_params
+    - id_from_query_string
+    - predictable_resource_id
+    - uuid_vs_integer_id
+    - missing_access_control
+
+# --------------------------------------------------------------------------
+# SSRF (Server-Side Request Forgery)
+# --------------------------------------------------------------------------
+ssrf:
+  checks:
+    - fetch_with_dynamic_url
+    - axios_with_dynamic_url
+    - xhr_with_dynamic_url
+    - new_url_from_user_input
+    - http_get_with_user_url
+    - dns_rebinding_risk
+    - redirect_following_enabled
+    - internal_ip_not_blocked
+    - localhost_not_blocked
+    - metadata_endpoint_accessible
+  internal_patterns:
+    - "127.0.0.1"
+    - "localhost"
+    - "0.0.0.0"
+    - "169.254.169.254"         # AWS metadata
+    - "metadata.google.internal" # GCP metadata
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+
+# --------------------------------------------------------------------------
+# React-Specific Security
+# --------------------------------------------------------------------------
+react:
+  checks:
+    - props_spread_injection
+    - direct_state_mutation
+    - uncontrolled_ref_access
+    - dangerous_href_javascript_uri
+    - client_secret_in_bundle
+    - unsafe_component_will_mount
+    - unescaped_user_input_in_jsx
+    - redux_state_sensitive_data
+    - context_api_sensitive_data
+    - ssr_xss_in_hydration
+    - eval_in_useEffect
+    - dynamic_import_user_input
+
+# --------------------------------------------------------------------------
+# Node.js-Specific Security
+# --------------------------------------------------------------------------
+node:
+  dangerous_apis:
+    - child_process.exec
+    - child_process.execSync
+    - child_process.spawn
+    - child_process.spawnSync
+    - child_process.execFile
+    - vm.runInNewContext
+    - vm.runInContext
+    - vm.runInThisContext
+    - vm.compileFunction
+    - "new Function"
+  # Only checks provable from static code/AST analysis
+  checks:
+    - command_injection
+    - eval_with_user_input
+    - process_env_leak
+    - unvalidated_redirect
+    - debug_mode_in_production
+    - verbose_error_messages
+    - unsafe_deserialization
+
+# --------------------------------------------------------------------------
+# Browser API Security
+# --------------------------------------------------------------------------
+browser:
+  sensitive_apis:
+    - navigator.clipboard.readText
+    - navigator.clipboard.writeText
+    - navigator.clipboard.read
+    - navigator.clipboard.write
+    - Notification.requestPermission
+    - navigator.geolocation.getCurrentPosition
+    - navigator.geolocation.watchPosition
+    - navigator.mediaDevices.getUserMedia
+    - navigator.mediaDevices.getDisplayMedia
+    - navigator.credentials.get
+    - navigator.credentials.create
+    - navigator.share
+    - navigator.bluetooth.requestDevice
+    - navigator.usb.requestDevice
+    - window.PaymentRequest
+  # Only checks provable from static code/AST analysis
+  checks:
+    - clipboard_read_without_user_gesture
+    - geolocation_without_consent
+    - camera_access_without_consent
+    - microphone_access_without_consent
+    - credential_api_misuse
+    - payment_api_misuse
+
+# --------------------------------------------------------------------------
+# Mobile Security (React Native / Capacitor / Cordova)
+# --------------------------------------------------------------------------
+mobile:
+  # Only checks provable from static code/AST analysis
+  checks:
+    - react_native_webview_injection
+    - deep_link_unvalidated
+    - insecure_local_storage
+    - sensitive_data_in_logs
+    - clipboard_data_exposure
+    - insecure_data_caching
+
+# --------------------------------------------------------------------------
+# Content Security Policy Checks
+# --------------------------------------------------------------------------
+csp:
+  dangerous_directives:
+    - "unsafe-inline"
+    - "unsafe-eval"
+    - "data:"
+    - "blob:"
+    - "*"
+  checks:
+    - missing_csp_header
+    - unsafe_inline_allowed
+    - unsafe_eval_allowed
+    - wildcard_source
+    - missing_frame_ancestors
+    - missing_base_uri
+    - report_only_mode
+    - nonce_reuse
+
+# --------------------------------------------------------------------------
+# Authentication & Session Security
+# --------------------------------------------------------------------------
+auth:
+  # Only checks provable from static code/AST analysis
+  checks:
+    - token_in_url
+    - token_in_localStorage
+    - session_fixation
+    - password_in_get_request
+    - oauth_open_redirect
+    - oauth_state_missing
+    - bearer_token_leak
+
+# --------------------------------------------------------------------------
+# Race Condition Detection
+# --------------------------------------------------------------------------
+race_condition:
+  # Only checks provable from static code/AST analysis
+  checks:
+    - toctou_file_operations
+    - non_atomic_read_modify_write
+    - double_submit_possible
+    - parallel_request_abuse
+
+# ============================================================================
+# MANUAL REVIEW CHECKLIST — Statically Unprovable Checks
+# ============================================================================
+# These checks were removed from automated detection because they cannot be
+# reliably proven from static code/AST analysis alone. They require runtime
+# behavior, server configuration, or deployment context. Include these in
+# penetration test checklists and manual audit reports.
+# ============================================================================
+manual_review_checklist:
+  description: >
+    Items below require manual verification or dynamic testing.
+    They are NOT emitted as automated findings because static analysis
+    cannot prove their presence/absence from JavaScript code alone.
+
+  # -- Mobile / Native --
+  mobile:
+    - id: "MANUAL-MOB-001"
+      check: "certificate_pinning_absent"
+      reason: "Pinning is enforced in native config (Info.plist, network_security_config.xml), not in JS"
+    - id: "MANUAL-MOB-002"
+      check: "root_detection_absent"
+      reason: "Root/jailbreak detection is a native SDK feature, not provable from JS bundle"
+    - id: "MANUAL-MOB-003"
+      check: "screenshot_capture_allowed"
+      reason: "FLAG_SECURE / allowsScreenshot is set in native code, not JS"
+    - id: "MANUAL-MOB-004"
+      check: "biometric_bypass"
+      reason: "Biometric auth strength depends on native keychain/keystore integration"
+    - id: "MANUAL-MOB-005"
+      check: "debug_build_in_production"
+      reason: "Build variant is environment/CI config, not determinable from JS bundle"
+    - id: "MANUAL-MOB-006"
+      check: "universal_link_hijacking"
+      reason: "Universal links are OS-level (apple-app-site-association), not provable from JS"
+
+  # -- Browser (requires user gesture timing / runtime behavior) --
+  browser:
+    - id: "MANUAL-BROWSER-001"
+      check: "clipboard_write_without_consent"
+      reason: "Clipboard write requires user gesture; static analysis cannot prove timing"
+    - id: "MANUAL-BROWSER-002"
+      check: "notification_spam"
+      reason: "Notification frequency depends on runtime behavior, not code structure"
+    - id: "MANUAL-BROWSER-003"
+      check: "fullscreen_api_abuse"
+      reason: "Fullscreen requires user gesture; abuse depends on UI context"
+    - id: "MANUAL-BROWSER-004"
+      check: "download_without_consent"
+      reason: "Download triggering depends on user interaction context"
+
+  # -- Race Condition --
+  concurrency:
+    - id: "MANUAL-RACE-001"
+      check: "concurrent_balance_check"
+      reason: "Requires runtime request timing; static analysis cannot prove exploitability"
+    - id: "MANUAL-RACE-002"
+      check: "missing_mutex_lock"
+      reason: "Lock granularity depends on server-side implementation, not client JS"
+
+  # -- Node.js Server Config --
+  server_config:
+    - id: "MANUAL-SRV-001"
+      check: "missing_helmet_headers"
+      reason: "Helmet middleware is a deployment concern; may be set at reverse proxy level"
+    - id: "MANUAL-SRV-002"
+      check: "missing_rate_limiting"
+      reason: "Rate limiting is typically at API gateway/WAF layer, not provable from JS"
+    - id: "MANUAL-SRV-003"
+      check: "missing_csrf_protection"
+      reason: "CSRF tokens may be injected by server framework (Rails, Django), not visible in JS"
+    - id: "MANUAL-SRV-004"
+      check: "directory_listing_enabled"
+      reason: "Web server config (nginx/apache), not detectable from JS code"
+
+  # -- Auth / Cookie Flags --
+  auth_config:
+    - id: "MANUAL-AUTH-001"
+      check: "missing_httponly_flag"
+      reason: "HttpOnly is set by server Set-Cookie header, not readable/verifiable from JS"
+    - id: "MANUAL-AUTH-002"
+      check: "missing_secure_flag"
+      reason: "Secure flag is a Set-Cookie attribute set by server"
+    - id: "MANUAL-AUTH-003"
+      check: "missing_samesite_flag"
+      reason: "SameSite is a Set-Cookie attribute set by server"
+    - id: "MANUAL-AUTH-004"
+      check: "weak_password_policy"
+      reason: "Client-side regex != server enforcement; server may accept anything"
+    - id: "MANUAL-AUTH-005"
+      check: "brute_force_no_lockout"
+      reason: "Account lockout is server-side; JS fetch retry loops != proven brute force"
+
+
+# ============================================================================
+# CONFIDENCE SCORING MODEL
+# ============================================================================
+# Formula: confidence = (taint_flow * W1) + (business_logic * W2) + (context * W3)
+# Used by false_positive_filter.py and exploitability_scorer.py to produce
+# a final 0.0–1.0 score for each finding.
+# ============================================================================
+confidence_scoring:
+  formula: "confidence = (taint_flow_score * taint_flow_weight) + (business_logic_score * business_logic_weight) + (context_score * context_weight)"
+
+  weights:
+    taint_flow_weight: 0.40        # Proven dataflow from source to sink
+    business_logic_weight: 0.40    # Matches a business logic rule (rules section)
+    context_weight: 0.20           # Environmental signals (framework, minified, test file)
+
+  # taint_flow_score components (0.0 – 1.0)
+  taint_flow_scoring:
+    full_taint_path_proven: 1.0          # Source → sink path confirmed by taint engine
+    partial_taint_path: 0.6              # Source or sink found but path not fully resolved
+    pattern_match_only: 0.3              # Regex/string match with no dataflow proof
+    no_taint_evidence: 0.0
+
+  # business_logic_score components (0.0 – 1.0)
+  business_logic_scoring:
+    rule_match_with_all_conditions: 1.0  # All rule conditions met
+    rule_match_partial_conditions: 0.6   # Some conditions met
+    category_match_only: 0.3             # Category detected but no specific rule match
+    no_rule_match: 0.0
+
+  # context_score components (0.0 – 1.0)
+  context_scoring:
+    production_code: 1.0                 # Main application code
+    library_code: 0.5                    # Third-party library (lower confidence)
+    test_code: 0.1                       # Test file (very low confidence)
+    minified_code: 0.7                   # Minified (harder to verify but still real)
+
+  # Thresholds for final disposition
+  thresholds:
+    auto_confirm: 0.70     # >= 0.70 → mark as confirmed finding
+    needs_review: 0.30     # >= 0.30 and < 0.70 → manual review required
+    auto_drop: 0.30        # < 0.30 → suppress as likely false positive

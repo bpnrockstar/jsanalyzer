@@ -1,0 +1,77 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+ENV/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment Variables
+.env
+*.env
+!.env.example
+
+# Test & Debug Files
+debug*.txt
+debug*.py
+out*.txt
+analyze*.py
+test_*.py
+*_test.py
+
+# Output Directories
+output/
+reports/
+poc_reports/
+js_output/
+benchmark_results*/
+scan_results*/
+results/
+
+# Test Files
+app.js
+vuln_sample.js
+*_benchmark.js
+*_vuln_lab.js
+test.com/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary Files
+*.tmp
+*.temp
+*.bak
+*.swp

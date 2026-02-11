@@ -1,0 +1,59 @@
+﻿# JSAnalyzer - Enterprise JavaScript Security Scanner
+
+# Core dependencies
+aiohttp>=3.9.0
+python-dotenv>=1.0.0  # .env file support for API keys
+
+# JavaScript parsing - tree-sitter (recommended, native ES2024)
+tree-sitter>=0.21.0
+tree-sitter-javascript>=0.21.0
+
+# JavaScript parsing - esprima (fallback)
+esprima>=4.0.1
+
+asyncio>=3.4.3
+
+# Browser automation for dynamic collection
+playwright>=1.40.0
+
+# Fuzzy hashing for deduplication
+ssdeep>=3.4
+
+# HTTP requests
+requests>=2.31.0
+
+# Data handling
+dataclasses-json>=0.6.3
+
+# Logging
+colorlog>=6.8.0
+
+# CLI
+click>=8.1.7
+rich>=13.7.0
+
+# Testing (optional)
+pytest>=7.4.0
+pytest-asyncio>=0.23.0
+pytest-cov>=4.1.0
+
+# AI validation (optional - requires API keys)
+google-generativeai>=0.3.0      # Gemini: GEMINI_API_KEY
+groq>=0.4.0                     # Groq: GROQ_API_KEY
+openai>=1.10.0                  # OpenAI (GPT-4o): OPENAI_API_KEY
+anthropic>=0.18.0               # Anthropic (Claude 3.5): ANTHROPIC_API_KEY
+
+# Source map parsing
+sourcemap>=0.2.1
+
+# JS beautification for readable reports
+jsbeautifier>=1.14.0
+
+# Phase 5: Distributed scanning (optional)
+redis>=5.0.0              # Redis client for distributed task queue
+
+# Phase 6: PDF report generation (optional)
+reportlab>=4.0.0          # Professional PDF security reports
+
+# Browser automation for dynamic verification (optional)
+# playwright>=1.40.0  # Already listed above
