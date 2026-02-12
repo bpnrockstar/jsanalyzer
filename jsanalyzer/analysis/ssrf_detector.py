@@ -137,6 +137,22 @@ _VALIDATION_KEYWORDS = [
     '.startswith', '.includes',
 ]
 
+# Client-side browser/React indicators (these are NOT server-side SSRF)
+_CLIENT_SIDE_INDICATORS = [
+    'React.createElement', 'o.default.createElement', 'createElement(',
+    'document.', 'window.', 'navigator.', 'location.href',
+    'ReactDOM.render', 'Vue.component', 'angular.module',
+    'getElementById', 'querySelector', 'addEventListener',
+    '__webpack', '__vite', 'exports.default', 'module.exports',
+]
+
+# Network functions that actually make requests (for URL construction validation)
+_NETWORK_FUNCTIONS = [
+    'fetch', 'axios', 'http.request', 'https.request',
+    'XMLHttpRequest', 'request(', 'got(',
+    'page.goto', 'page.navigate', 'pdf.create',
+]
+
 
 class SSRFDetector:
     """
@@ -155,6 +171,7 @@ class SSRFDetector:
         self.source_code = ""
         self._ast = None
         self._taint = None  # TaintValidator instance
+        self._is_client_side = None  # Cache for client-side detection
 
     def detect(self, parsed_file: Any, symbolic_state: Optional[ExecutionState] = None, context=None) -> List[Finding]:
         """Detect SSRF vulnerabilities.
@@ -184,6 +201,9 @@ class SSRFDetector:
         # Quick check: does the file have HTTP-related code?
         if not self._has_http_code():
             return findings
+        
+        # Detect if this is client-side code (cache result)
+        self._is_client_side = self._detect_client_side_context()
 
         # Initialize taint validator from pre-computed flows
         try:
@@ -297,10 +317,19 @@ class SSRFDetector:
                 if first_text.upper() in ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'):
                     return 'xhr_user_input'
 
-        # new URL(...) construction
+        # new URL(...) construction - ONLY flag if in server context AND used for requests
         if callee == 'URL' and node.type == 'NewExpression':
+            # Skip if this is client-side code (React, browser, etc.)
+            if self._is_client_side:
+                return None
+            # Check if URL is followed by network usage
+            if not self._is_url_used_for_network_request(node):
+                return None
             return 'url_construction'
         if callee in ('url.parse', 'url.resolve'):
+            # Node.js url module - only flag in server context
+            if self._is_client_side:
+                return None
             return 'url_construction'
 
         # new Image() → resource loading
@@ -465,6 +494,64 @@ class SSRFDetector:
         # Limit to 5 most relevant
         return endpoints[:5]
 
+    def _detect_client_side_context(self) -> bool:
+        """Detect if this is client-side browser/React code (not server-side).
+        
+        Returns True if this appears to be client-side code where SSRF is not possible.
+        """
+        if not self.source_code:
+            return False
+        
+        # Check for multiple client-side indicators
+        client_indicators_found = 0
+        for indicator in _CLIENT_SIDE_INDICATORS:
+            if indicator in self.source_code:
+                client_indicators_found += 1
+                if client_indicators_found >= 2:  # Need at least 2 indicators
+                    logger.debug(f"Client-side context detected, skipping SSRF detection")
+                    return True
+        
+        # Check for bundled/minified frontend code patterns
+        lines = self.source_code.split('\n')
+        if len(lines) > 0:
+            first_lines = '\n'.join(lines[:10]).lower()
+            if 'webpack' in first_lines or 'vite' in first_lines or 'parcel' in first_lines:
+                return True
+            # Very long single lines = minified frontend bundle
+            if any(len(line) > 5000 for line in lines[:5]):
+                return True
+        
+        return False
+    
+    def _is_url_used_for_network_request(self, url_node: ASTNode) -> bool:
+        """Check if a URL construction is followed by actual network usage.
+        
+        For 'new URL(x)', checks if the result is passed to fetch/axios/etc.
+        Returns False for isolated URL parsing (e.g., validation, parsing only).
+        """
+        # Get the variable name if URL is assigned
+        # Example: const myUrl = new URL(input)
+        parent = url_node.parent
+        if not parent:
+            # No parent context - assume it might be used
+            return True
+        
+        # Check surrounding code (next 10 lines) for network functions
+        line_num = url_node.line
+        lines = self.source_code.split('\n')
+        start = max(0, line_num - 1)
+        end = min(len(lines), line_num + 10)
+        context = '\n'.join(lines[start:end]).lower()
+        
+        # Look for network functions using the URL
+        for net_fn in _NETWORK_FUNCTIONS:
+            if net_fn.lower() in context:
+                return True
+        
+        # If URL is just constructed but not used for requests, skip it
+        logger.debug(f"URL construction at line {line_num} not followed by network usage")
+        return False
+
     # ------------------------------------------------------------------
     # Finding creation + gates (unchanged logic)
     # ------------------------------------------------------------------
@@ -549,12 +636,24 @@ class SSRFDetector:
         ))
 
         server_side = candidate.pattern_type in ('node_http', 'headless_ssrf', 'pdf_ssrf')
+        
+        # Lower confidence for url_construction pattern (often false positives)
+        if candidate.pattern_type == 'url_construction':
+            exploitability_score = 0.40  # Low confidence - needs manual review
+            details = "URL construction - verify server-side usage and network request"
+        elif server_side:
+            exploitability_score = 0.90
+            details = "Server-side SSRF - high confidence"
+        else:
+            exploitability_score = 0.75
+            details = "Client/server context - verify execution environment"
+        
         finding.add_gate_result(GateResult(
             gate_name="Gate 3: Exploitability",
             passed=True,
-            score=0.90 if server_side else 0.75,
-            details="Server-side SSRF" if server_side else "Client/server context",
-            evidence={"server_side": server_side},
+            score=exploitability_score,
+            details=details,
+            evidence={"server_side": server_side, "pattern_type": candidate.pattern_type},
         ))
 
         return finding

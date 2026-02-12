@@ -616,6 +616,14 @@ OWASP_MAPPING: Dict[VulnerabilityType, Dict[str, str]] = {
 
 
 class POCGenerator:
+    def _extract_property_name(self, payload: str) -> str:
+        """Extract property name from payload for pollution verification step."""
+        if '"' in payload:
+            try:
+                return payload.split('"')[3]
+            except IndexError:
+                return 'polluted'
+        return 'polluted'
     """
     Enhanced Proof-of-Concept generator.
     
@@ -633,7 +641,7 @@ class POCGenerator:
     
     def generate(self, finding: Finding) -> Dict[str, Any]:
         """
-        Generate POC for a finding.
+        Generate POC for a finding and save as markdown.
         
         Args:
             finding: Validated finding
@@ -650,6 +658,8 @@ class POCGenerator:
         
         # Generate exploit payload and steps
         poc = self._generate_exploit(finding)
+        # Always save markdown POC file
+        self.save_markdown(finding)
         
         return {
             "poc_code": poc["payload"],
@@ -659,7 +669,7 @@ class POCGenerator:
             "remediation": poc["remediation"],
             "cvss": cvss,
             "cwe": cwe,
-            "owasp": owasp
+            "owasp": owasp,
         }
     
     def generate_markdown(self, finding: Finding) -> str:
@@ -672,7 +682,21 @@ class POCGenerator:
         Returns:
             Markdown content
         """
-        poc = self.generate(finding)
+        vuln_type = finding.vulnerability_type
+        cvss = CVSS_SCORES.get(vuln_type, CVSS_SCORES[VulnerabilityType.OTHER])
+        cwe = CWE_MAPPING.get(vuln_type, CWE_MAPPING[VulnerabilityType.OTHER])
+        owasp = OWASP_MAPPING.get(vuln_type, OWASP_MAPPING[VulnerabilityType.OTHER])
+        exploit = self._generate_exploit(finding)
+        poc = {
+            "poc_code": exploit["payload"],
+            "steps": exploit["steps"],
+            "prerequisites": exploit["prerequisites"],
+            "impact": exploit["impact"],
+            "remediation": exploit["remediation"],
+            "cvss": cvss,
+            "cwe": cwe,
+            "owasp": owasp,
+        }
         
         md = f"""# Vulnerability Report: {finding.title}
 
@@ -1025,7 +1049,7 @@ class POCGenerator:
                 f"3. {input_step}",
                 f"4. Gadget type: **{gadget_type}** — payload targets this attack class",
                 f"5. Send payload: `{primary_payload}`",
-                f"6. Verify pollution: Open browser console → `({{}}).{gadget_payloads[0].split('"')[3] if '"' in gadget_payloads[0] else 'polluted'}` should return truthy",
+                f"6. Verify pollution: Open browser console → `({{}}).{self._extract_property_name(gadget_payloads[0])}` should return truthy",
                 f"7. Escalate: {self._pp_escalation_guide(gadget_type)}",
             ],
             "prerequisites": [
@@ -1127,6 +1151,29 @@ class POCGenerator:
         url_source = meta.get('url_source', 'unknown')
         pattern_type = meta.get('pattern_type', 'unknown')
         internal_endpoints = meta.get('internal_endpoints', [])
+        
+        # Get confidence from finding
+        confidence = getattr(finding, 'confidence', 100)
+        
+        # Build low-confidence warning if needed
+        low_confidence_warning = ""
+        if confidence < 50:
+            low_confidence_warning = (
+                "\n\n⚠️ **LOW CONFIDENCE WARNING** ⚠️\n"
+                f"This finding has {confidence}% confidence. Common false positive causes:\n"
+                "- **Client-side code**: `new URL()` in browser/React doesn't cause SSRF\n"
+                "- **URL parsing only**: URL construction without network requests is safe\n"
+                "- **Validation present**: Security controls may prevent exploitation\n\n"
+                "**Before testing**: Verify this is server-side code that makes HTTP requests.\n"
+            )
+        elif pattern_type == 'url_construction':
+            low_confidence_warning = (
+                "\n\n📋 **REVIEW REQUIRED**\n"
+                "This is URL construction only. SSRF requires:\n"
+                "1. Server-side execution (Node.js, not browser)\n"
+                "2. URL used in network requests (fetch, axios, http.request)\n"
+                "3. No validation/whitelisting\n\n"
+            )
 
         # Cloud metadata payloads per provider
         cloud_payloads = {
@@ -1262,7 +1309,7 @@ class POCGenerator:
                 f"Input source: `{url_source}`" if url_source != 'unknown' else "User-controllable URL input",
                 f"**Test only 1-2 payloads** — efficient exploitation, stop on success" + (f" (use found endpoints: {internal_endpoints[0]})" if internal_endpoints else " (try localhost first)"),
             ],
-            "impact": f"SSRF via `{fetch_fn}({url_param})` — "
+            "impact": low_confidence_warning + f"SSRF via `{fetch_fn}({url_param})` — "
                       f"{'**CRITICAL**: Headless browser SSRF can read internal pages and execute JavaScript. ' if pattern_type == 'headless_ssrf' else ''}"
                       f"{'**CRITICAL**: PDF generation SSRF can exfiltrate internal data via rendered output. ' if pattern_type == 'pdf_ssrf' else ''}"
                       f"Can expose internal services, cloud metadata (AWS/GCP/Azure credentials), "

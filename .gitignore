@@ -44,6 +44,8 @@ out*.txt
 analyze*.py
 test_*.py
 *_test.py
+validate_implementation.py
+claude_integration.py
 
 # Output Directories
 output/
@@ -53,6 +55,7 @@ js_output/
 benchmark_results*/
 scan_results*/
 results/
+test_fixed_output.json/
 
 # Test Files
 app.js
@@ -60,6 +63,7 @@ vuln_sample.js
 *_benchmark.js
 *_vuln_lab.js
 test.com/
+test_ssrf_fix.py
 
 # Logs
 *.log

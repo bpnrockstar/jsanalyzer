@@ -1708,6 +1708,22 @@ This vulnerability spans multiple files, making it harder to detect manually.
             "scan_folder": str(scan_folder)
         }
         
+        # ========== POC GENERATION ==========
+        logger.info("\n" + "=" * 60)
+        logger.info("POC GENERATION")
+        logger.info("=" * 60)
+        
+        poc_count = 0
+        for finding in final_findings:
+            try:
+                self.poc_generator.generate(finding)
+                poc_count += 1
+            except Exception as e:
+                logger.debug(f"POC error for {finding.title}: {e}")
+        
+        result.stats["pocs_generated"] = poc_count
+        logger.info(f"POCs generated: {poc_count} (saved to {self.poc_generator.output_dir})")
+        
         # Reports - Two-Tier Generation
         # Tier 1: Confirmed (Zero False Positive)
         confirmed_json = scan_folder / "confirmed_report.json"
