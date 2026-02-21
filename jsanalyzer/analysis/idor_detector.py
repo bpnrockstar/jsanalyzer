@@ -121,12 +121,13 @@ class IDORDetector:
         self.parser = ASTParser()
         self.source_code: str = ""
     
+
     def detect(self, parsed_file: Any) -> List[Finding]:
         """
-        Detect IDOR vulnerabilities in JavaScript code.
+        Detect IDOR vulnerabilities in JavaScript code using AST and Taint analysis.
         
         Args:
-            parsed_file: ParsedFile object or raw source code
+            parsed_file: ParsedFile object
         
         Returns:
             List of IDOR vulnerability findings
@@ -136,16 +137,20 @@ class IDORDetector:
             file_path = getattr(parsed_file, 'url', None) or getattr(parsed_file, 'file_path', 'unknown')
             ast = parsed_file.ast
         else:
-            self.source_code = str(parsed_file)
-            file_path = "unknown"
-            ast = self.parser.parse(self.source_code)
+            # Should not happen in strict AST mode, but handle gracefully
+            return []
         
         findings: List[Finding] = []
         
         if not ast:
-            # Fallback to regex-based detection for unparseable code
-            findings.extend(self._regex_detection(file_path))
             return findings
+
+        # Initialize Taint Validator
+        from jsanalyzer.analysis.taint_validator import TaintValidator
+        try:
+            self._taint = TaintValidator(parsed_file)
+        except Exception:
+            self._taint = None
         
         # AST-based detection
         candidates = self._find_idor_patterns(ast)
@@ -158,9 +163,6 @@ class IDORDetector:
             finding = self._create_finding(candidate, file_path)
             finding = self._apply_three_gates(finding, candidate)
             findings.append(finding)
-        
-        # Also run regex detection for patterns AST might miss
-        findings.extend(self._regex_detection(file_path))
         
         # Deduplicate by line number
         seen_lines = set()
@@ -177,6 +179,7 @@ class IDORDetector:
         """Find IDOR patterns in AST."""
         candidates: List[IDORCandidate] = []
         
+        # Walk AST once
         for node in self.parser.walk(ast):
             # Pattern 1: Template literals in API calls
             # fetch(`/api/users/${userId}`)
@@ -187,320 +190,275 @@ class IDORDetector:
             
             # Pattern 2: String concatenation for URLs
             # fetch('/api/users/' + userId)
-            if node.type == 'BinaryExpression':
-                if hasattr(node.node, 'operator') and node.node.operator == '+':
-                    candidate = self._analyze_string_concat(node)
-                    if candidate:
-                        candidates.append(candidate)
+            elif node.type == 'BinaryExpression':
+                # Check for + operator
+                operator = getattr(node, 'operator', None)
+                if not operator and hasattr(node, 'children'):
+                    # Tree-sitter might have operator as child or field
+                     pass # handled by structure check implies concatenation usually for strings
+                
+                # Simplified check for binary expression string concat
+                candidate = self._analyze_string_concat(node)
+                if candidate:
+                     candidates.append(candidate)
             
             # Pattern 3: API call with dynamic path/params
             # axios.get('/api/users', { params: { id: userId } })
-            if node.type == 'CallExpression':
+            elif node.type == 'CallExpression':
                 candidate = self._analyze_api_call(node)
                 if candidate:
                     candidates.append(candidate)
         
         return candidates
-    
+
+    def _is_user_controlled(self, var_name: str, node: ASTNode) -> bool:
+        """
+        Check if a variable comes from user-controlled source.
+        Uses TaintValidator if available, otherwise strict source checks.
+        """
+        # 1. Check Taint Analysis (Primary)
+        if self._taint:
+            line = getattr(node, 'line', 0)
+            if line and self._taint.has_user_input_flow(line):
+                return True
+                
+        # 2. Check known user-controlled variable names (Secondary/Heuristic)
+        # Verify strict source context if possible
+        var_lower = var_name.lower()
+        
+        # Distinct high-risk ID variable names
+        user_controlled_names = [
+            'req.params', 'req.query', 'req.body', 
+            'params.id', 'query.id', 'body.id',
+            'orderId', 'userId', 'accountId', 'docId', 'fileId'
+        ]
+        
+        # If the variable name itself strongly implies an ID from params/query
+        # Use word boundary matching to avoid false positives like 'queryBuilder', 'bodyParser'
+        import re
+        for src in ['params', 'query', 'body']:
+            pattern = r'\b' + re.escape(src) + r'\b|\b' + re.escape(src) + r'\.'
+            if re.search(pattern, var_lower):
+                return True
+
+        if any(name.lower() == var_lower for name in user_controlled_names):
+             # Check if we can find origin (simple AST lookup)? 
+             # For now, trust high-entropy names if in API context
+             return True
+
+        return False
+
+    def _is_api_path(self, path: str) -> bool:
+        """Heuristically check if a string looks like an API path."""
+        path_lower = path.lower()
+        # Common API path indicators
+        if any(p in path_lower for p in ['/api/', '/v1/', '/v2/', '/rest/', '/graphql']):
+            return True
+        # Check if it starts with a known sensitive endpoint
+        for endpoint_key in SENSITIVE_ENDPOINTS.keys():
+            if f'/{endpoint_key}' in path_lower:
+                return True
+        return False
+
+    def _identify_sensitive_resource(self, path: str) -> Optional[str]:
+        """Identify a sensitive resource from an API path."""
+        path_lower = path.lower()
+        for resource, data in SENSITIVE_ENDPOINTS.items():
+            # Look for /resource/ or /resource (at end)
+            if f'/{resource}/' in path_lower or path_lower.endswith(f'/{resource}'):
+                return resource
+        return None
+
     def _analyze_template_literal(self, node: ASTNode) -> Optional[IDORCandidate]:
         """Analyze template literal for IDOR pattern."""
         try:
-            tl = node.node
-            
-            # Build the template string
-            quasis = getattr(tl, 'quasis', [])
-            expressions = getattr(tl, 'expressions', [])
-            
-            if not quasis or not expressions:
+            # Extract simple parts for heuristic check
+            source = self.parser.get_node_text(node)
+            if not source or '${' not in source:
+                 return None
+
+            is_sql = any(k in source.upper() for k in ['SELECT ', 'INSERT ', 'UPDATE ', 'DELETE ', 'FROM ', 'WHERE '])
+            if not is_sql and not self._is_api_path(source):
                 return None
             
-            # Reconstruct template to check if it looks like an API endpoint
-            template_str = ''
-            for i, quasi in enumerate(quasis):
-                if hasattr(quasi, 'value') and hasattr(quasi.value, 'raw'):
-                    template_str += quasi.value.raw
-                if i < len(expressions):
-                    template_str += '${EXPR}'
+            sensitive_resource = self._identify_sensitive_resource(source)
+            if not sensitive_resource and is_sql:
+                sensitive_resource = 'database_record'
             
-            # Check if it looks like an API path with dynamic segment
-            if not self._is_api_path(template_str):
-                return None
-            
-            # Check for sensitive resources
-            sensitive_resource = self._identify_sensitive_resource(template_str)
-            
-            # Extract the expression being interpolated
+            # Extract variables inside ${...}
             id_variables = []
-            for expr in expressions:
-                var_name = self.parser.get_identifier_name(expr)
-                if var_name:
-                    id_variables.append(var_name)
+            
+            # Robust extraction: Walk the children
+            for child in self.parser.walk(node):
+                 if child.type in ['Identifier', 'identifier']:
+                      name = self.parser.get_node_text(child)
+                      if name and name not in id_variables:
+                           id_variables.append(name)
             
             if not id_variables:
                 return None
             
-            # Check if variable is user-controlled
-            id_var = id_variables[0]
-            is_user_controlled = self._is_user_controlled(id_var, node)
-            
-            if not is_user_controlled:
-                return None
-            
-            # Get surrounding context
-            lines = self.source_code.split('\n')
-            start_line = max(0, node.line - 3)
-            end_line = min(len(lines), node.line + 3)
-            context = '\n'.join(lines[start_line:end_line])
-            
-            # Check for auth/ownership validation
-            has_auth = self._has_auth_check(context)
-            has_ownership = self._has_ownership_check(context, id_var)
-            
-            return IDORCandidate(
-                endpoint=template_str,
-                id_source='template_literal',
-                id_variable=id_var,
-                http_method=self._detect_http_method(context),
-                line=node.line,
-                context_code=context,
-                sensitive_resource=sensitive_resource or 'unknown',
-                has_auth_check=has_auth,
-                has_ownership_check=has_ownership,
-                is_numeric_id=self._is_numeric_id_pattern(id_var),
-                node=node
-            )
-        except Exception as e:
-            logger.debug(f"Error analyzing template literal: {e}")
+            # Check candidates
+            for id_var in id_variables:
+                is_ctrl = self._is_user_controlled(id_var, node)
+                if is_ctrl:
+                    # Get surrounding context (Expanded window)
+                    lines = self.source_code.split('\n')
+                    start_line = max(0, node.line - 10)
+                    end_line = min(len(lines), node.line + 5)
+                    context = '\n'.join(lines[start_line:end_line])
+                    
+                    return IDORCandidate(
+                        endpoint=source,
+                        id_source='template_literal',
+                        id_variable=id_var,
+                        http_method=self._detect_http_method(context),
+                        line=node.line,
+                        context_code=context,
+                        sensitive_resource=sensitive_resource or 'unknown',
+                        has_auth_check=self._has_auth_check(context),
+                        has_ownership_check=self._has_ownership_check(context, id_var),
+                        is_numeric_id=self._is_numeric_id_pattern(id_var),
+                        node=node
+                    )
+            return None
+        except Exception:
             return None
     
     def _analyze_string_concat(self, node: ASTNode) -> Optional[IDORCandidate]:
         """Analyze string concatenation for IDOR pattern."""
         try:
-            expr = node.node
+            # Flatten binary expression to find "string" + "var"
+            # This requires a helper or recursive walk
             
-            # Get the concatenated parts
-            parts = self._flatten_binary_expr(expr)
+            # Simple check: left is string literal, right is identifier (or vice versa)
+            left = getattr(node, 'left', None)
+            right = getattr(node, 'right', None)
             
-            # Check if it looks like URL building
-            url_part = None
-            id_part = None
+            if not left or not right:
+                # Tree-sitter children check
+                if hasattr(node, 'children') and len(node.children) == 3:
+                     # left op right
+                     left = node.children[0]
+                     right = node.children[2]
             
-            for part in parts:
-                if hasattr(part, 'type'):
-                    if part.type == 'Literal' and hasattr(part, 'value'):
-                        val = str(part.value)
-                        if '/' in val or 'api' in val.lower():
-                            url_part = val
-                    elif part.type == 'Identifier':
-                        id_part = part.name
+            url_part = ""
+            id_part = ""
             
-            if not url_part or not id_part:
-                return None
+            # Check Left
+            left_text = self.parser.get_node_text(left)
+            if self._is_api_path(left_text):
+                url_part = left_text
             
-            if not self._is_api_path(url_part):
-                return None
+            # Check Right (Identifier)
+            if getattr(right, 'type', '') == 'Identifier' or getattr(right, 'type', '') == 'identifier':
+                id_part = self.parser.get_node_text(right)
             
-            sensitive_resource = self._identify_sensitive_resource(url_part)
-            
-            lines = self.source_code.split('\n')
-            start_line = max(0, node.line - 3)
-            end_line = min(len(lines), node.line + 3)
-            context = '\n'.join(lines[start_line:end_line])
-            
-            return IDORCandidate(
-                endpoint=url_part + '${' + id_part + '}',
-                id_source='string_concat',
-                id_variable=id_part,
-                http_method=self._detect_http_method(context),
-                line=node.line,
-                context_code=context,
-                sensitive_resource=sensitive_resource or 'unknown',
-                has_auth_check=self._has_auth_check(context),
-                has_ownership_check=self._has_ownership_check(context, id_part),
-                is_numeric_id=self._is_numeric_id_pattern(id_part),
-                node=node
-            )
-        except Exception as e:
-            logger.debug(f"Error analyzing string concat: {e}")
+            if url_part and id_part:
+                is_ctrl = self._is_user_controlled(id_part, node)
+                if is_ctrl:
+                     lines = self.source_code.split('\n')
+                     start_line = max(0, node.line - 10)
+                     end_line = min(len(lines), node.line + 5)
+                     context = '\n'.join(lines[start_line:end_line])
+                     
+                     return IDORCandidate(
+                        endpoint=url_part + ' + ' + id_part,
+                        id_source='string_concat',
+                        id_variable=id_part,
+                        http_method=self._detect_http_method(context),
+                        line=node.line,
+                        context_code=context,
+                        sensitive_resource=self._identify_sensitive_resource(url_part) or 'unknown',
+                        has_auth_check=self._has_auth_check(context),
+                        has_ownership_check=self._has_ownership_check(context, id_part),
+                        is_numeric_id=self._is_numeric_id_pattern(id_part),
+                        node=node
+                    )
             return None
-    
+        except Exception:
+            return None
+
     def _analyze_api_call(self, node: ASTNode) -> Optional[IDORCandidate]:
         """Analyze API call for IDOR pattern."""
         try:
-            call = node.node
+            # Check callee
             callee_name = self.parser.get_callee_name(node)
-            
             if not callee_name:
                 return None
             
-            # Check for common API call patterns - fix overly broad matching
-            api_patterns = ['fetch', 'axios', 'ajax', 'http', 'request']
-            callee_lower = callee_name.lower()
-            is_api_call = any(
-                callee_lower == p or callee_lower.endswith('.' + p)
-                for p in api_patterns
-            ) or any(
-                p in callee_lower
-                for p in ('http.get', 'http.post', 'request.get', 'request.post', 'api.')
-            )
-            if not is_api_call:
-                return None
+            # Common High-Risk Patterns
+            # 1. ORM methods: User.findById(req.params.id)
+            # 2. SQL queries: db.query(`... WHERE id = ${id}`)
+            # 3. HTTP clients: fetch('/api/' + id)
             
-            args = getattr(call, 'arguments', [])
+            api_patterns = [
+                'fetch', 'axios', 'http', 'request', 
+                'findById', 'findOne', 'findByPk', 'query', 'execute',
+                'get', 'post', 'put', 'delete', 'patch'
+            ]
+            
+            if not any(p in callee_name for p in api_patterns):
+                return None
+
+            args = self.parser.get_call_arguments(node)
             if not args:
                 return None
+
+            # Check 1st argument (usually ID or Query)
+            arg0 = args[0]
             
-            # Analyze the URL argument
-            first_arg = args[0]
-            
-            if hasattr(first_arg, 'type') and first_arg.type == 'TemplateLiteral':
-                # Already handled by template literal analysis
-                return None
-            
-            # Check for object with params
-            if len(args) > 1:
-                config_arg = args[1]
-                if hasattr(config_arg, 'type') and config_arg.type == 'ObjectExpression':
-                    params_candidate = self._check_params_object(config_arg, node)
-                    if params_candidate:
-                        return params_candidate
-            
-            return None
-        except Exception as e:
-            logger.debug(f"Error analyzing API call: {e}")
-            return None
-    
-    def _check_params_object(self, obj_node: Any, parent_node: ASTNode) -> Optional[IDORCandidate]:
-        """Check object for id/params that could be IDOR."""
-        try:
-            props = getattr(obj_node, 'properties', [])
-            
-            for prop in props:
-                key = self.parser.get_identifier_name(getattr(prop, 'key', None))
-                if key in ['params', 'data', 'body']:
-                    value = getattr(prop, 'value', None)
-                    if value and hasattr(value, 'type') and value.type == 'ObjectExpression':
-                        # Check inner properties for ID fields
-                        inner_props = getattr(value, 'properties', [])
-                        for inner in inner_props:
-                            inner_key = self.parser.get_identifier_name(getattr(inner, 'key', None))
-                            if inner_key and ('id' in inner_key.lower() or 'uuid' in inner_key.lower()):
-                                inner_value = getattr(inner, 'value', None)
-                                if inner_value:
-                                    var_name = self.parser.get_identifier_name(inner_value)
-                                    if var_name and self._is_user_controlled(var_name, parent_node):
-                                        lines = self.source_code.split('\n')
-                                        context = lines[parent_node.line - 1] if parent_node.line <= len(lines) else ""
-                                        
-                                        return IDORCandidate(
-                                            endpoint=f"API call with {inner_key} parameter",
-                                            id_source='params_object',
-                                            id_variable=var_name,
-                                            http_method=self._detect_http_method(context),
-                                            line=parent_node.line,
-                                            context_code=context,
-                                            sensitive_resource=inner_key,
-                                            node=parent_node
-                                        )
+            # Case A: ORM Call -> findById(tainted_var)
+            if 'findById' in callee_name or 'findByPk' in callee_name:
+                # If arg0 is a tainted variable
+                arg_text = self.parser.get_node_text(arg0)
+                if self._is_user_controlled(arg_text, node):
+                     return self._create_idor_candidate(node, arg_text, "ORM Method Call", callee_name)
+
+            # Case B: SQL Query -> db.query("... " + id) or db.query(`... ${id}`)
+            if 'query' in callee_name or 'execute' in callee_name:
+                # If arg0 is a template literal or binary expression, it's already caught by other handlers!
+                # We only need to catch direct variable usage if that happens (less common for string queries)
+                pass 
+
+            # Case C: HTTP Client -> fetch(url)
+            # Caught by Template/Binary checks usually. 
+            # But what if fetch(user_input_url)?
+            if any(c in callee_name for c in ['fetch', 'axios', 'http', 'request']):
+                 arg_text = self.parser.get_node_text(arg0)
+                 if self._is_user_controlled(arg_text, node):
+                      # This is SSRF/IDOR mix, but if it points to sensitive endpoint...
+                      return self._create_idor_candidate(node, arg_text, "Direct URL Taint", callee_name)
+
             return None
         except Exception as e:
             return None
-    
+
+    def _create_idor_candidate(self, node: ASTNode, var_name: str, source_type: str, resource: str) -> IDORCandidate:
+         lines = self.source_code.split('\n')
+         start_line = max(0, node.line - 10)
+         end_line = min(len(lines), node.line + 5)
+         context = '\n'.join(lines[start_line:end_line])
+         
+         return IDORCandidate(
+            endpoint=resource,
+            id_source=source_type,
+            id_variable=var_name,
+            http_method=self._detect_http_method(context),
+            line=node.line,
+            context_code=context,
+            sensitive_resource=resource,
+            has_auth_check=self._has_auth_check(context),
+            has_ownership_check=self._has_ownership_check(context, var_name),
+            is_numeric_id=self._is_numeric_id_pattern(var_name),
+            node=node
+        )
+
+
     def _regex_detection(self, file_path: str) -> List[Finding]:
-        """Fallback regex-based detection for common IDOR patterns."""
-        findings: List[Finding] = []
-        lines = self.source_code.split('\n')
-        
-        # Pattern: Dynamic API paths with variables
-        patterns = [
-            # Template literals with IDs
-            (r'`[^`]*/(users?|accounts?|orders?|documents?|files?|profiles?)/\$\{([^}]+)\}[^`]*`', 
-             'Template literal with dynamic ID'),
-            # String concat with IDs
-            (r"['\"][^'\"]*/(users?|accounts?|orders?)/['\"]?\s*\+\s*([a-zA-Z_][a-zA-Z0-9_]*)",
-             'String concatenation with dynamic ID'),
-            # URLSearchParams get with ID
-            (r'(searchParams|URLSearchParams)[^;]*\.get\s*\(\s*[\'\"](id|user_?id|account_?id|order_?id)[\'\"]\s*\)',
-             'URL parameter ID extraction'),
-            # Direct ID from URL/query
-            (r'(params|query)\s*\.\s*(id|userId|accountId|orderId|documentId)',
-             'Direct ID from route/query params'),
-        ]
-        
-        for i, line in enumerate(lines, 1):
-            for pattern, desc in patterns:
-                if re.search(pattern, line, re.IGNORECASE):
-                    # Check if there's auth nearby
-                    context_start = max(0, i - 5)
-                    context_end = min(len(lines), i + 5)
-                    context = '\n'.join(lines[context_start:context_end])
-                    
-                    if self._has_ownership_check(context, ''):
-                        continue  # Skip if ownership check found
-                    
-                    findings.append(Finding(
-                        vulnerability_type=VulnerabilityType.IDOR,
-                        title=f"Potential IDOR: {desc}",
-                        description=(
-                            f"Detected pattern that may allow unauthorized access to resources. "
-                            f"User-controlled ID parameter flows into API request without visible "
-                            f"ownership validation. Verify server-side authorization."
-                        ),
-                        severity=Severity.HIGH,
-                        source_url=file_path,
-                        location=Location(
-                            file_path=file_path,
-                            line_start=i,
-                            line_end=i,
-                            code_snippet=line.strip()[:200]
-                        ),
-                        metadata={
-                            "detection_method": "regex",
-                            "pattern": desc,
-                            "bounty_potential": "HIGH - IDOR is a common high-payout vulnerability"
-                        }
-                    ))
-        
-        return findings
-    
-    def _is_api_path(self, path: str) -> bool:
-        """Check if string looks like an API endpoint."""
-        api_indicators = ['/api/', '/v1/', '/v2/', '/graphql', '/rest/', '/users', '/accounts']
-        return any(ind in path.lower() for ind in api_indicators) or path.startswith('/')
-    
-    def _identify_sensitive_resource(self, path: str) -> Optional[str]:
-        """Identify which sensitive resource type the path accesses."""
-        path_lower = path.lower()
-        for resource, info in SENSITIVE_ENDPOINTS.items():
-            if resource in path_lower:
-                return resource
-        return None
-    
-    def _is_user_controlled(self, var_name: str, node: ASTNode) -> bool:
-        """Check if a variable comes from user-controlled source."""
-        var_lower = var_name.lower()
-        
-        # Common user-controlled variable name patterns
-        user_controlled_names = [
-            'id', 'userid', 'user_id', 'accountid', 'account_id',
-            'orderid', 'order_id', 'docid', 'doc_id', 'param',
-            'routeid', 'route_id', 'slug', 'uuid'
-        ]
-        
-        if any(pattern in var_lower for pattern in user_controlled_names):
-            return True
-        
-        # Check surrounding code for user-controlled sources
-        lines = self.source_code.split('\n')
-        start = max(0, node.line - 10)
-        end = min(len(lines), node.line + 5)
-        context = '\n'.join(lines[start:end])
-        
-        for source in USER_CONTROLLED_SOURCES:
-            if source in context and var_name in context:
-                return True
-        
-        return False
+        """Removed: Regex detection is no longer supported."""
+        return []
+
     
     def _has_auth_check(self, context: str) -> bool:
         """Check if context contains authentication check."""
@@ -519,11 +477,19 @@ class IDORDetector:
             'req.user.id', 'session.user', 'owner', 'belongs', 'authorize',
             'canAccess', 'hasPermission', 'checkOwner', 'validateOwner',
             'isOwner', 'isAuthorized', '=== user.id', '=== userId',
-            'forbidden', 'unauthorized'
+            'forbidden', 'unauthorized', '!=='
         ]
-        context_lower = context.lower()
-        return any(p.lower() in context_lower for p in ownership_patterns)
-    
+        
+        # Check if any line in context contains BOTH the id_var AND an ownership pattern
+        # This reduces false positives where an auth check exists but for a different variable
+        for line in context.split('\n'):
+            line_lower = line.lower()
+            if id_var.lower() in line_lower:
+                if any(p.lower() in line_lower for p in ownership_patterns):
+                    return True
+                    
+        return False
+
     def _is_numeric_id_pattern(self, var_name: str) -> bool:
         """Check if variable name suggests numeric/sequential ID."""
         numeric_patterns = ['id', 'num', 'number', 'index', 'idx', 'count']

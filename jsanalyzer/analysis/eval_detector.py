@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location, GateResult
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
+from jsanalyzer.analysis.universal_sink_validator import UniversalSinkValidator
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,8 @@ class EvalDetector:
         self._is_webpack = False
         self._is_minified = False
         self._taint = None  # TaintValidator instance
+        self._sink_validator: Optional[UniversalSinkValidator] = None
+        self._query_engine: Optional[ASTQueryEngine] = None
     
     def detect(self, parsed_file: Any, context=None) -> List[Finding]:
         """Detect unsafe code execution patterns."""
@@ -172,6 +176,20 @@ class EvalDetector:
             self._taint = TV(parsed_file)
         except Exception:
             self._taint = None
+            
+        # Initialize universal sink validator
+        self._sink_validator = UniversalSinkValidator(parsed_file, context)
+
+        # Initialize AST Query Engine (AST-pure replacement for text heuristics)
+        ast = self._ast if self._ast is not None else self.parser.parse(self.source_code, tolerant=True)
+        if ast:
+            try:
+                self._query_engine = ASTQueryEngine(ast, self.source_code, self.parser)
+            except Exception as e:
+                logger.debug(f"ASTQueryEngine init failed, falling back: {e}")
+                self._query_engine = None
+        else:
+            self._query_engine = None
 
         issues = self._find_eval_issues()
         
@@ -231,7 +249,7 @@ class EvalDetector:
         if issue_type is None:
             return None
 
-        return self._build_issue(issue_type, line_num, lines, seen)
+        return self._build_issue(issue_type, line_num, lines, seen, sink_node=node)
 
     def _classify_call(self, node: ASTNode, callee: str) -> Optional[str]:
         """Map a callee name to an issue type."""
@@ -346,7 +364,7 @@ class EvalDetector:
         if line_num in seen or line_num == 0:
             return None
 
-        return self._build_issue(issue_type, line_num, lines, seen)
+        return self._build_issue(issue_type, line_num, lines, seen, sink_node=node)
 
     # ---- JSX attribute checks (dangerouslySetInnerHTML) -----------------
 
@@ -372,7 +390,7 @@ class EvalDetector:
         if line_num in seen or line_num == 0:
             return None
 
-        return self._build_issue(issue_type, line_num, lines, seen)
+        return self._build_issue(issue_type, line_num, lines, seen, sink_node=node)
 
     # ---- Property checks (__html in React) ------------------------------
 
@@ -387,9 +405,55 @@ class EvalDetector:
             line_num = node.line
             if line_num in seen or line_num == 0:
                 return None
-            return self._build_issue('react_dangerous', line_num, lines, seen)
+            
+            # Check if value is static or safe before flagging
+            value_node = node.child_by_field_name('value') or (node.children[2] if len(node.children) > 2 else None)
+            if value_node and self._is_safe_html_value(value_node):
+                return None  # Static string or sanitized - safe
+            
+            return self._build_issue('react_dangerous', line_num, lines, seen, sink_node=node)
 
         return None
+    
+    def _is_safe_html_value(self, value_node: ASTNode) -> bool:
+        """Check if __html value is safe (static string or sanitized).
+        
+        AST-pure: checks node type and traces through sanitizer calls.
+        
+        Safe patterns:
+        - Static string literals: __html: "<p>Hello</p>"
+        - Sanitized values: __html: DOMPurify.sanitize(...)
+        
+        Unsafe patterns:
+        - Variables: __html: userContent
+        - Expressions: __html: msg + htmlSuffix
+        """
+        if not value_node:
+            return False
+        
+        node_type = getattr(value_node, 'type', '')
+        
+        # Static string literal = safe
+        if node_type in ('Literal', 'string', 'template_string', 'string_fragment'):
+            return True
+        
+        # AST-pure: check if value is a sanitizer call or traces to one
+        if self._query_engine:
+            if node_type == 'CallExpression':
+                callee = self.parser.get_callee_name(value_node)
+                if callee:
+                    from jsanalyzer.analysis.ast_query_engine import SANITIZER_CALLS
+                    callee_lower = callee.lower()
+                    if any(s.lower() in callee_lower or callee_lower in s.lower()
+                           for s in SANITIZER_CALLS):
+                        return True
+            # Trace through variable definitions to see if value comes from sanitizer
+            sanitizer = self._query_engine._resolve_to_sanitizer(value_node)
+            if sanitizer:
+                return True
+        
+        # Everything else (variables, expressions) is potentially unsafe
+        return False
 
     # ------------------------------------------------------------------
     # Helpers for argument inspection
@@ -438,21 +502,52 @@ class EvalDetector:
     # Issue builder + context checks
     # ------------------------------------------------------------------
 
-    def _build_issue(self, issue_type: str, line_num: int, lines: List[str], seen: set) -> Optional[EvalIssue]:
-        """Common logic: sanitization check, user-input check, minified filtering."""
-        # Sanitization nearby → skip
-        if self._has_sanitization_nearby(line_num, lines):
+    def _build_issue(self, issue_type: str, line_num: int, lines: List[str], seen: set,
+                     sink_node: Optional[ASTNode] = None) -> Optional[EvalIssue]:
+        """Common logic: sanitization check, user-input check, minified filtering.
+        
+        AST-pure: uses ASTQueryEngine to check sanitization and user input
+        via actual data-flow tracing instead of text-proximity heuristics.
+        """
+        # ── AST-pure sanitization check ──
+        if self._has_sanitization_at_sink(sink_node, issue_type):
             return None
 
-        has_user_input = self._has_user_input_nearby(line_num, lines)
+        # ── User input analysis (AST-first, then validator, then legacy) ──
+        has_user_input = False
+        user_input_source = None
+        
+        # Priority 1: AST data-flow tracing via query engine
+        if self._query_engine and sink_node:
+            has_input, source = self._query_engine.has_user_input_at_sink(sink_node)
+            if has_input:
+                has_user_input = True
+                user_input_source = source
 
-        # In minified / webpack code require strict evidence of user input
+        # Priority 2: Universal sink validator (taint engine integration)
+        if not has_user_input and self._sink_validator:
+            validation_result = self._sink_validator.is_sink_user_controlled(
+                line_number=line_num,
+                sink_name=issue_type,
+                code_context='\n'.join(lines[max(0, line_num-5):min(len(lines), line_num+3)])
+            )
+            has_user_input = validation_result.is_user_controlled
+            self._last_validation_result = validation_result
+        else:
+            self._last_validation_result = None
+
+        # Priority 3: Taint engine flow confirmation (no text fallback!)
+        if not has_user_input and self._taint:
+            if self._taint.has_user_input_flow(line_num, tolerance=3):
+                has_user_input = True
+
+        # ── Minified code filter: require strict AST evidence ──
         if self._is_minified:
-            strict = self._has_strict_user_input_nearby(line_num, lines)
+            strict = self._has_strict_user_input_ast(sink_node)
             if not strict and issue_type in (
                 'function_constructor', 'indirect_eval', 'timeout_string',
                 'document_write', 'inner_html', 'insert_adjacent',
-                'jquery_html', 'script_injection',
+                'jquery_html', 'script_injection', 'react_dangerous',
             ):
                 return None
 
@@ -475,49 +570,57 @@ class EvalDetector:
         )
 
     # ------------------------------------------------------------------
-    # Context heuristics (text-based — intentionally lightweight)
+    # AST-pure context checks (replace text-proximity heuristics)
     # ------------------------------------------------------------------
 
-    def _has_sanitization_nearby(self, line_num: int, lines: List[str]) -> bool:
-        """Check whether sanitization is present in a small window."""
-        start = max(0, line_num - 5)
-        end = min(len(lines), line_num + 5)
-        ctx = '\n'.join(lines[start:end]).lower()
-
-        sanitizers = [
-            'dompurify', 'sanitize', 'escapehtml', 'encodehtml', 'xss-filters',
-            'textcontent', 'innertext', 'createtextnode',
-            'validator.escape', 'cleanhtml', 'purify.sanitize', 'htmlentities',
-        ]
-        return any(s in ctx for s in sanitizers)
-    
-    def _has_user_input_nearby(self, line_num: int, lines: List[str]) -> bool:
-        """Check if user input reaches this line — taint-first, proximity fallback."""
-        # Priority 1: Actual taint flow confirmation
-        if self._taint and self._taint.has_user_input_flow(line_num, tolerance=3):
-            return True
-
-        # Priority 2: Text-based proximity heuristic (fallback)
-        start = max(0, line_num - 10)
-        end = min(len(lines), line_num + 5)
-        context = '\n'.join(lines[start:end]).lower()
+    def _has_sanitization_at_sink(self, sink_node: Optional[ASTNode],
+                                   sink_type: str = '') -> bool:
+        """AST-pure sanitization check.
         
-        return any(src.lower() in context for src in USER_INPUT_SOURCES)
+        Replaces _has_sanitization_nearby() which just did:
+            ctx = '\\n'.join(lines[start:end]).lower()
+            return any(s in ctx for s in sanitizers)
+        
+        Now checks:
+        1. Is the sink guarded by an if-statement calling a sanitizer?
+        2. Is the sink's argument the RETURN VALUE of a sanitizer call?
+        3. Does the argument trace through a variable assigned from sanitizer?
+        
+        Also verifies the sanitizer actually covers this sink type
+        (e.g., encodeURIComponent does NOT protect innerHTML).
+        """
+        if not self._query_engine or not sink_node:
+            return False
+        
+        is_sanitized, reason = self._query_engine.has_sanitizer_call_protecting(
+            sink_node, sink_type=sink_type
+        )
+        return is_sanitized
 
-    def _has_strict_user_input_nearby(self, line_num: int, lines: List[str]) -> bool:
-        """Stricter user input check for minified/webpack code."""
-        start = max(0, line_num - 5)
-        end = min(len(lines), line_num + 3)
-        context = '\n'.join(lines[start:end])
-
-        strict_indicators = [
-            'location.search', 'location.hash', 'location.href',
-            'document.URL', 'document.referrer', 'window.name',
-            'req.body', 'req.query', 'req.params', 'request.body',
-            'event.data', 'postMessage', 'URLSearchParams',
-            'JSON.parse', 'useParams', 'useSearchParams',
-        ]
-        return any(ind in context for ind in strict_indicators)
+    def _has_strict_user_input_ast(self, sink_node: Optional[ASTNode]) -> bool:
+        """AST-pure strict user input check for minified/webpack code.
+        
+        Replaces _has_strict_user_input_nearby() which searched text.
+        Now traces the sink's arguments through the AST to find canonical
+        taint sources.
+        """
+        if not self._query_engine or not sink_node:
+            return False
+        
+        # Trace the first argument of the sink call
+        source = self._query_engine.trace_argument_source(sink_node, arg_index=0)
+        if source:
+            return True
+        
+        # For assignment sinks (innerHTML = x), trace the RHS
+        if self._query_engine._node_type(sink_node) == 'AssignmentExpression':
+            rhs = self._query_engine._get_field(sink_node, 'right')
+            if rhs:
+                resolved = self._query_engine._resolve_to_source(rhs)
+                if resolved:
+                    return True
+        
+        return False
     
     def _create_finding(self, issue: EvalIssue, file_path: str) -> Finding:
         """Create finding from eval issue."""
@@ -548,8 +651,30 @@ class EvalDetector:
         if issue.has_user_input:
             user_input_warning = "\n\n⚠️ **User input detected nearby** - high risk of exploitation!"
         
+        # Classify vulnerability type: XSS-related patterns -> DOM_XSS, others -> COMMAND_INJECTION
+        xss_issue_types = (
+            'document_write', 'inner_html', 'insert_adjacent',
+            'jquery_html', 'react_dangerous', 'angular_bypass',
+            'vue_vhtml', 'srcdoc',
+        )
+        vuln_type = VulnerabilityType.DOM_XSS if issue.issue_type in xss_issue_types else VulnerabilityType.COMMAND_INJECTION
+        
+        # Get validation metadata if available
+        validation_metadata = {}
+        if hasattr(self, '_last_validation_result') and self._last_validation_result:
+            validation_metadata = {
+                'validation_method': 'universal_sink_validator',
+                'evidence_type': self._last_validation_result.evidence_type,
+                'evidence_details': self._last_validation_result.evidence_details,
+                'user_input_source': self._last_validation_result.user_input_source,
+                'sanitization_found': self._last_validation_result.sanitization_found,
+                'validation_confidence': self._last_validation_result.confidence
+            }
+        else:
+            validation_metadata = {'validation_method': 'legacy_pattern_matching'}
+        
         finding = Finding(
-            vulnerability_type=VulnerabilityType.DOM_XSS if 'xss' in issue.issue_type.lower() or 'html' in issue.issue_type.lower() else VulnerabilityType.COMMAND_INJECTION,
+            vulnerability_type=vuln_type,
             title=titles.get(issue.issue_type, f"Unsafe Code Execution: {issue.issue_type}"),
             description=f"{EVAL_PATTERNS[issue.issue_type]['description']}{user_input_warning}\n\n**Code:**\n```javascript\n{issue.code}\n```",
             severity=severity_map.get(issue.severity, Severity.HIGH),
@@ -564,7 +689,8 @@ class EvalDetector:
                 "vuln_subtype": "code_execution",
                 "issue_type": issue.issue_type,
                 "has_user_input": issue.has_user_input,
-                "bounty_tip": self._get_bounty_tip(issue.issue_type)
+                "bounty_tip": self._get_bounty_tip(issue.issue_type),
+                **validation_metadata  # Include validation details
             }
         )
         

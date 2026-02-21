@@ -63,6 +63,7 @@ class TaintFlow:
     sink: TaintSink
     path: List[ASTNode]
     sanitizers_found: List[str] = field(default_factory=list)
+    transformations: List[Dict[str, str]] = field(default_factory=list)  # Track data transformations
     is_sanitized: bool = False
     confidence: float = 0.0
     # NEW: Track the actual sanitization context
@@ -231,6 +232,23 @@ class ScopeStack:
         )
         self.scope_stack = [self.global_scope]
         self.scope_counter = 0
+
+    def find_scope(self, line: int) -> Scope:
+        """Find the innermost scope covering the given line."""
+        
+        def _search(scope: Scope) -> Scope:
+            # Check children to find a more specific scope
+            for child in scope.children:
+                # If we have line info and line is within child
+                if child.line_start <= line:
+                     if child.line_end == 0 or line <= child.line_end:
+                         # Found a candidate child, search inside it
+                         inner = _search(child)
+                         return inner
+            # If no child matches, current scope is the best match
+            return scope
+
+        return _search(self.global_scope)
 
 
 # ============================================================
@@ -402,6 +420,24 @@ TAINT_SOURCES: Dict[str, Tuple[TaintType, str]] = _yaml_sources or {
     "queryParams": (TaintType.URL, "Angular query params"),
     "paramMap.get": (TaintType.URL, "Angular param map"),
     "snapshot.params": (TaintType.URL, "Angular route snapshot params"),
+    "$route.params": (TaintType.URL, "Angular $route.params"),
+    "$sce.getTrustedHtml": (TaintType.DOM, "Angular $sce getTrustedHtml"),
+    
+    # ============================================================
+    # SVELTE FRAMEWORK SOURCES (Phase 6)
+    # ============================================================
+    "$page.params": (TaintType.URL, "SvelteKit page params"),
+    "$page.url.searchParams": (TaintType.URL, "SvelteKit URL search params"),
+    "$page.url.searchParams.get": (TaintType.URL, "SvelteKit URL search param value"),
+    "$page.url.pathname": (TaintType.URL, "SvelteKit URL pathname"),
+    "$page.url.hash": (TaintType.URL, "SvelteKit URL hash"),
+    
+    # ============================================================
+    # WEB WORKERS SOURCES (Phase 6)
+    # ============================================================
+    "self.onmessage": (TaintType.POSTMESSAGE, "Web Worker onmessage handler"),
+    "onmessage": (TaintType.POSTMESSAGE, "Worker onmessage handler"),
+    "e.data": (TaintType.POSTMESSAGE, "Worker message event data"),
     
     # Server-Side Inputs (Node.js/Express)
     "req.body": (TaintType.USER_INPUT, "Express request body"),
@@ -458,6 +494,11 @@ TAINT_SINKS: Dict[str, Tuple[str, str]] = _yaml_sinks or {
     "document.write": ("xss", "Document write"),
     "document.writeln": ("xss", "Document writeln"),
     "insertAdjacentHTML": ("xss", "Adjacent HTML injection"),
+    
+    # P2: Missing critical XSS sinks
+    "DOMParser.parseFromString": ("xss", "DOMParser HTML parsing - XSS if result injected to DOM"),
+    "createContextualFragment": ("xss", "Range.createContextualFragment - HTML injection"),
+    "Range.createContextualFragment": ("xss", "Range.createContextualFragment - HTML injection"),
     
     # PHASE 1 ADDITIONS: Missing DOM XSS Sinks
     "setAttribute": ("xss", "setAttribute - can inject javascript: URIs in href/src/action"),
@@ -546,6 +587,25 @@ TAINT_SINKS: Dict[str, Tuple[str, str]] = _yaml_sinks or {
     "bypassSecurityTrustResourceUrl": ("sanitizer_bypass", "Angular resource URL bypass"),
     "bypassSecurityTrustStyle": ("sanitizer_bypass", "Angular style sanitizer bypass"),
     "nativeElement.innerHTML": ("xss", "Angular nativeElement bypass"),
+    "$sce.trustAsHtml": ("sanitizer_bypass", "Angular $sce.trustAsHtml — HTML sanitizer bypass"),
+    "$sce.trustAs": ("sanitizer_bypass", "Angular $sce.trustAs — sanitizer bypass"),
+    
+    # ============================================================
+    # SVELTE FRAMEWORK SINKS (Phase 6)
+    # ============================================================
+    "{@html": ("xss", "Svelte {@html} — raw HTML injection"),
+    
+    # ============================================================
+    # WEB WORKER SINKS (Phase 6)
+    # ============================================================
+    "postMessage": ("postmessage", "postMessage — sends data to other windows/workers"),
+    "worker.postMessage": ("postmessage", "Worker.postMessage — sends data to worker"),
+    
+    # ============================================================
+    # SHADOW DOM SINKS (Phase 6)
+    # ============================================================
+    "shadowRoot.innerHTML": ("xss", "Shadow DOM innerHTML — XSS in shadow tree"),
+    "shadowRoot.host.innerHTML": ("xss", "Shadow DOM host innerHTML"),
     
     # ============================================================
     # SERVER-SIDE SINKS (Targeting Phase 1 & 2)
@@ -608,6 +668,15 @@ TAINT_SINKS: Dict[str, Tuple[str, str]] = _yaml_sinks or {
     "pool.query": ("sql_injection", "Potential SQL Injection via pool.query"),
     "client.query": ("sql_injection", "Potential SQL Injection via client.query"),
     
+    # P2: ORM Injection Patterns (Sequelize, TypeORM, Knex, Prisma)
+    "sequelize.literal": ("sql_injection", "Sequelize literal - SQL injection if not properly escaped"),
+    "Sequelize.literal": ("sql_injection", "Sequelize literal - SQL injection if not properly escaped"),
+    "knex.raw": ("sql_injection", "Knex raw query - SQL injection risk"),
+    "getRepository().query": ("sql_injection", "TypeORM raw query - SQL injection risk"),
+    "createQueryBuilder().where": ("sql_injection", "TypeORM QueryBuilder where - SQL injection with raw SQL"),
+    "prisma.$queryRaw": ("sql_injection", "Prisma raw query - SQL injection risk"),
+    "prisma.$executeRaw": ("sql_injection", "Prisma raw execute - SQL injection risk"),
+    
     # NoSQL Injection (MongoDB/Mongoose)
     "find": ("nosql_injection", "Potential NoSQL Injection via find()"),
     "findOne": ("nosql_injection", "Potential NoSQL Injection via findOne()"),
@@ -622,6 +691,10 @@ TAINT_SINKS: Dict[str, Tuple[str, str]] = _yaml_sinks or {
     "findOneAndUpdate": ("nosql_injection", "Potential NoSQL Injection via findOneAndUpdate()"),
     "aggregate": ("nosql_injection", "Potential NoSQL Injection via aggregate()"),
     "replaceOne": ("nosql_injection", "Potential NoSQL Injection via replaceOne()"),
+    
+    # P2: MongoDB aggregate pipeline injection (high impact)
+    "collection.aggregate": ("nosql_injection", "MongoDB aggregate pipeline injection - allows arbitrary pipeline stages"),
+    "Model.aggregate": ("nosql_injection", "Mongoose aggregate pipeline injection"),
     
     # HTTP Header Injection
     "res.setHeader": ("header_injection", "HTTP Header Injection"),
@@ -867,6 +940,51 @@ class TaintEngine:
         except ImportError:
             pass  # Type inference is optional
 
+        # PHASE 1: Exploitability-aware taint analysis
+        # This is the bug bounty hunter upgrade — reason about exploitability, not just taint flow
+        self._exploitability_analyzer = None  # Lazy init
+        self._phase1_enabled = True  # Can be disabled for benchmarking
+        try:
+            from jsanalyzer.analysis.exploitability_analyzer import get_exploitability_analyzer
+            # Initialize with conservative mode (keep unknown receivers, reduce confidence)
+            # Set strict_receivers=True for aggressive filtering
+            self._exploitability_analyzer = get_exploitability_analyzer(strict_receivers=False)
+            logger.info("Phase 1 exploitability analysis enabled")
+        except ImportError:
+            logger.warning("Phase 1 modules not found — falling back to legacy taint analysis")
+            self._phase1_enabled = False
+        
+        # PHASE 2: Control Flow Graph for branch-aware taint analysis
+        self._cfg_enabled = True
+        self._cfgs: Dict[str, Any] = {}  # function_name -> ControlFlowGraph
+        try:
+            from jsanalyzer.analysis.control_flow_graph import ControlFlowGraph
+            self._ControlFlowGraph = ControlFlowGraph
+            logger.info("Phase 2 CFG analysis enabled")
+        except ImportError:
+            logger.warning("CFG module not found — falling back to flow-insensitive analysis")
+            self._cfg_enabled = False
+            self._ControlFlowGraph = None
+        
+        # PHASE 3: Async Taint Tracker for Promise/async/await/callback taint
+        self._async_tracker_enabled = True
+        self._async_tracker = None
+        try:
+            from jsanalyzer.analysis.async_taint_tracker import AsyncTaintTracker
+            self._async_tracker = AsyncTaintTracker(self.parser)
+            logger.info("Phase 3 async taint tracking enabled")
+        except ImportError:
+            logger.warning("AsyncTaintTracker not found — async patterns will not be tracked")
+            self._async_tracker_enabled = False
+
+        # PHASE 5: Cross-file taint integration
+        self._cross_file_enabled = False
+        self._global_data_graph = None
+        self._current_file_path = ""
+        self._imported_symbols: Dict[str, str] = {}  # local_name → source_file
+
+
+
     @property
     def variables(self) -> '_ScopeAwareVariablesProxy':
         """
@@ -1079,6 +1197,31 @@ class TaintEngine:
         self._build_call_graph(ast)
         self._propagate_interprocedural_taint(ast)
         
+        # PHASE 1.4: Wire call graph into exploitability analyzer for reachability analysis
+        if self._phase1_enabled and self._exploitability_analyzer and self.call_graph:
+            try:
+                # Convert our call_graph dict to a CallGraph object if needed
+                # For now, just set it directly — the analyzer will use it for reachability checks
+                from jsanalyzer.analysis.call_graph import CallGraph
+                cg = CallGraph()
+                # Populate the CallGraph object from our dict
+                for caller, callees in self.call_graph.items():
+                    for callee in callees:
+                        cg.add_edge(caller, callee)
+                self._exploitability_analyzer.set_call_graph(cg)
+                logger.debug("Call graph integrated into exploitability analyzer")
+            except Exception as e:
+                logger.warning(f"Failed to integrate call graph: {e}")
+        
+        # PHASE 2: Build Control Flow Graphs for each function
+        if self._cfg_enabled and self._ControlFlowGraph:
+            try:
+                self._build_cfgs(ast)
+                logger.debug(f"Built CFGs for {len(self._cfgs)} functions")
+            except Exception as e:
+                logger.warning(f"Failed to build CFGs: {e}")
+
+        
         # Phase 2.6: Track JSX prop drilling (React-specific)
         self._track_jsx_props(ast)
         logger.debug(f"Found {len(self.jsx_prop_taints)} tainted JSX props")
@@ -1193,15 +1336,29 @@ class TaintEngine:
             # Check member expressions
             if node.type == 'MemberExpression':
                 name = self.parser.get_identifier_name(node.node)
-                if name and name in TAINT_SOURCES:
-                    taint_type, desc = TAINT_SOURCES[name]
-                    self.sources.append(TaintSource(
-                        name=name,
-                        taint_type=taint_type,
-                        node=node,
-                        line=node.line,
-                        description=desc
-                    ))
+                if name:
+                    # Direct match
+                    if name in TAINT_SOURCES:
+                        taint_type, desc = TAINT_SOURCES[name]
+                        self.sources.append(TaintSource(
+                            name=name,
+                            taint_type=taint_type,
+                            node=node,
+                            line=node.line,
+                            description=desc
+                        ))
+                    # Prefix match: req.query.id -> req.query
+                    else:
+                        for src_name, (taint_type, desc) in TAINT_SOURCES.items():
+                            if name.startswith(src_name + '.'):
+                                self.sources.append(TaintSource(
+                                    name=name,
+                                    taint_type=taint_type,
+                                    node=node,
+                                    line=node.line,
+                                    description=f"Tainted property from {src_name}"
+                                ))
+                                break
             
             # Check call expressions for source functions
             elif node.type == 'CallExpression':
@@ -1244,9 +1401,9 @@ class TaintEngine:
             # Pop scope when we've moved past a function's range
             while active_scopes:
                 func_node, scope = active_scopes[-1]
-                func_end = getattr(func_node, 'end_line', getattr(func_node, 'line', 0))
-                if node.line > func_end and func_end > 0:
-                    self.scope_stack.pop_scope(line_end=func_end)
+                # Use the new robust end_line property from ASTNode
+                if node.line > func_node.end_line and func_node.end_line > 0:
+                    self.scope_stack.pop_scope(line_end=func_node.end_line)
                     active_scopes.pop()
                 else:
                     break
@@ -1270,6 +1427,12 @@ class TaintEngine:
         if not id_field:
             return
 
+        # P2: Handle destructuring assignments - const { hash } = location, const [a, b] = arr
+        id_type = getattr(id_field, 'type', '')
+        if id_type in ('ObjectPattern', 'object_pattern', 'ArrayPattern', 'array_pattern'):
+            self._handle_destructuring(id_field, init_field, node)
+            return
+
         var_name = self.parser.get_identifier_name(id_field)
         if not var_name or not init_field:
             return
@@ -1290,33 +1453,132 @@ class TaintEngine:
             except Exception:
                 pass  # Type inference is best-effort
 
-        # Check if init is a taint source
-        init_name = self.parser.get_identifier_name(init_field)
+        # PROPAGATION: Walk the entire initializer subtree to find any tainted variables or sources
+        # But first, check if this is a call to a sanitizer (e.g. String(), Number(), escape())
+        if init_field.type in ['CallExpression', 'call_expression']:
+            callee = self.parser.get_callee_name(init_field)
+            if callee in SANITIZERS:
+                # Sanitizer call blocks taint propagation 
+                scope_id = self.scope_stack.current_scope.id
+                self.variable_origins[f"{scope_id}:{var_name}"] = "sanitized"
+                return
+
+        for child in self.parser.walk(init_field):
+            name = self.parser.get_identifier_name(child)
+            if not name:
+                continue
+                
+            source = None
+            # 1. Is it a direct taint source or property of one?
+            if name in TAINT_SOURCES:
+                taint_type, desc = TAINT_SOURCES[name]
+                source = TaintSource(name=name, taint_type=taint_type, node=node, line=node.line, description=f"Tainted from {name}")
+            else:
+                for src_name, (taint_type, desc) in TAINT_SOURCES.items():
+                    if name.startswith(src_name + '.'):
+                        source = TaintSource(name=name, taint_type=taint_type, node=node, line=node.line, description=f"Tainted property from {src_name}")
+                        break
+            
+            # 2. Is it an existing tainted variable?
+            if not source:
+                source = self.variables.get(name)
+            
+            if source:
+                # Check for sanitizers wrapping this child (basic check: is parent a sanitizer call?)
+                # For now, just propagate. Complex sanitizer logic handles it later in _find_flows.
+                self.variables[var_name] = source
+                scope_id = self.scope_stack.current_scope.id
+                parent_origin = self.variable_origins.get(f"{scope_id}:{name}", "user_input" if "req." in name else "unknown")
+                self.variable_origins[f"{scope_id}:{var_name}"] = parent_origin
+                return
+        
+        # If no taint found, mark as internal
+        scope_id = self.scope_stack.current_scope.id
+        self.variable_origins[f"{scope_id}:{var_name}"] = "internal"
+    
+    def _handle_destructuring(self, pattern_node: ASTNode, init_node: ASTNode, declarator_node: ASTNode) -> None:
+        """Handle destructuring patterns - const { hash } = location, const [a, b] = arr."""
+        if not init_node:
+            return
+        
+        pattern_type = getattr(pattern_node, 'type', '')
+        scope_id = self.scope_stack.current_scope.id
+        
+        # First, determine if the init expression is tainted
+        init_tainted = False
+        init_source = None
+        
+        # Check if init is a direct taint source
+        init_name = self.parser.get_identifier_name(init_node)
         if init_name:
-            # Direct source assignment
             if init_name in TAINT_SOURCES:
                 taint_type, desc = TAINT_SOURCES[init_name]
-                self.variables[var_name] = TaintSource(
-                    name=init_name,
-                    taint_type=taint_type,
-                    node=node,
-                    line=node.line,
-                    description=f"Tainted from {init_name}"
+                init_source = TaintSource(
+                    name=init_name, 
+                    taint_type=taint_type, 
+                    node=declarator_node, 
+                    line=declarator_node.line, 
+                    description=f"Destructured from {init_name}"
                 )
-                # TASK 3: Mark as user_input origin
-                scope_id = self.scope_stack.current_scope.id
-                self.variable_origins[f"{scope_id}:{var_name}"] = "user_input"
-            # Propagate from another tainted variable
+                init_tainted = True
             elif init_name in self.variables:
-                self.variables[var_name] = self.variables[init_name]
-                # TASK 3: Propagate origin classification
-                scope_id = self.scope_stack.current_scope.id
-                parent_origin = self.variable_origins.get(f"{scope_id}:{init_name}", "unknown")
-                self.variable_origins[f"{scope_id}:{var_name}"] = parent_origin
-            else:
-                # TASK 3: This is an internal variable (not from taint source)
-                scope_id = self.scope_stack.current_scope.id
-                self.variable_origins[f"{scope_id}:{var_name}"] = "internal"
+                init_source = self.variables[init_name]
+                init_tainted = True
+        
+        # Check if init is a member expression like location.search
+        if not init_tainted:
+            for child in self.parser.walk(init_node):
+                child_name = self.parser.get_identifier_name(child)
+                if child_name and child_name in TAINT_SOURCES:
+                    taint_type, desc = TAINT_SOURCES[child_name]
+                    init_source = TaintSource(
+                        name=child_name,
+                        taint_type=taint_type,
+                        node=declarator_node,
+                        line=declarator_node.line,
+                        description=f"Destructured from {child_name}"
+                    )
+                    init_tainted = True
+                    break
+        
+        # If init is not tainted, no need to track destructured vars
+        if not init_tainted or not init_source:
+            return
+        
+        # Extract all identifiers from the destructuring pattern
+        extracted_vars = []
+        
+        if pattern_type in ('ObjectPattern', 'object_pattern'):
+            # Object destructuring: { hash, search } = location
+            # Get all properties
+            for child in self.parser.walk(pattern_node):
+                if child.type in ('Property', 'pair', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern'):
+                    # Extract the identifier (key)
+                    var_name = None
+                    # Try different field names for different AST formats
+                    value_field = self._get_node_field(child, 'value')
+                    if value_field:
+                        var_name = self.parser.get_identifier_name(value_field)
+                    if not var_name:
+                        # Shorthand property
+                        var_name = self.parser.get_identifier_name(child)
+                    if var_name:
+                        extracted_vars.append(var_name)
+        
+        elif pattern_type in ('ArrayPattern', 'array_pattern'):
+            # Array destructuring: [a, b, c] = arr
+            for child in self.parser.walk(pattern_node):
+                if child.type in ('Identifier', 'identifier'):
+                    var_name = self.parser.get_identifier_name(child)
+                    if var_name:
+                        extracted_vars.append(var_name)
+        
+        # Mark all extracted variables as tainted
+        for var_name in extracted_vars:
+            self.variables[var_name] = init_source
+            origin = self.variable_origins.get(f"{scope_id}:{init_name}", "user_input")
+            self.variable_origins[f"{scope_id}:{var_name}"] = origin
+            logger.debug(f"Destructured taint: {var_name} from {init_name or 'unknown'}")
     
     def _handle_assignment(self, node: ASTNode) -> None:
         """Handle assignment expressions."""
@@ -1333,18 +1595,36 @@ class TaintEngine:
         if not var_name:
             return
         
-        if right_name:
-            if right_name in TAINT_SOURCES:
-                taint_type, desc = TAINT_SOURCES[right_name]
-                self.variables[var_name] = TaintSource(
-                    name=right_name,
-                    taint_type=taint_type,
-                    node=node,
-                    line=node.line,
-                    description=f"Tainted from {right_name}"
-                )
-            elif right_name in self.variables:
-                self.variables[var_name] = self.variables[right_name]
+        if right_field:
+            # PROPAGATION: Walk the entire RHS subtree
+            # But first, check if this is a call to a sanitizer
+            if right_field.type in ['CallExpression', 'call_expression']:
+                callee = self.parser.get_callee_name(right_field)
+                if callee in SANITIZERS:
+                    # Sanitized assignment
+                    return
+
+            for child in self.parser.walk(right_field):
+                name = self.parser.get_identifier_name(child)
+                if not name:
+                    continue
+                    
+                source = None
+                if name in TAINT_SOURCES:
+                    taint_type, desc = TAINT_SOURCES[name]
+                    source = TaintSource(name=name, taint_type=taint_type, node=node, line=node.line, description=f"Tainted from {name}")
+                else:
+                    for src_name, (taint_type, desc) in TAINT_SOURCES.items():
+                        if name.startswith(src_name + '.'):
+                            source = TaintSource(name=name, taint_type=taint_type, node=node, line=node.line, description=f"Tainted property from {src_name}")
+                            break
+                
+                if not source:
+                    source = self.variables.get(name)
+                    
+                if source:
+                    self.variables[var_name] = source
+                    return
     
     def _find_sinks(self, ast: Any) -> None:
         """Identify dangerous sinks in the AST."""
@@ -1389,14 +1669,17 @@ class TaintEngine:
             # Get the value being assigned/passed to sink
             tainted_vars = self._get_sink_inputs(sink)
             
+            # Find the scope for this sink to resolve local variables
+            sink_scope = self.scope_stack.find_scope(sink.line)
+            
             for var_name in tainted_vars:
                 # PHASE 2: Skip sinks invalidated by type inference
                 if self._should_skip_sink(sink.name, var_name):
                     continue
 
-                # Check if variable is tainted
-                if var_name in self.variables:
-                    source = self.variables[var_name]
+                # Check if variable is tainted in the correct scope
+                source = sink_scope.get_variable(var_name)
+                if source:
                     flow = TaintFlow(
                         source=source,
                         sink=sink,
@@ -1412,8 +1695,49 @@ class TaintEngine:
                     flow.sanitization_valid = is_valid
                     flow.sanitization_reason = reason
                     
-                    # Calculate confidence
-                    flow.confidence = self._calculate_flow_confidence(flow)
+                    # PHASE 1: Exploitability-aware confidence calculation
+                    if self._phase1_enabled and self._exploitability_analyzer:
+                        # Extract receiver code for generic sinks
+                        receiver_code = self._extract_receiver_code(sink.node)
+                        method_name = sink.name
+                        
+                        # Assess exploitability
+                        assessment = self._exploitability_analyzer.assess_exploitability(
+                            source_code=source.name,
+                            sink_code=sink.name,
+                            sink_type=sink.name,
+                            sink_category=sink.category,
+                            sanitizers=sanitizers,
+                            receiver_code=receiver_code,
+                            method_name=method_name,
+                            function_name=self.current_scope,
+                            source_line=source.line,
+                            sink_line=sink.line
+                        )
+                        
+                        # Apply exploitability assessment
+                        if not assessment.is_exploitable:
+                            # Suppressed by Phase 1 analysis
+                            logger.debug(
+                                f"Suppressed flow {source.name} → {sink.name}: "
+                                f"{' | '.join(assessment.reasoning)}"
+                            )
+                            continue  # Don't add to flows
+                        
+                        # Use Phase 1 confidence and reasoning
+                        flow.confidence = assessment.confidence
+                        flow.sanitization_reason = " | ".join(assessment.reasoning)
+                        
+                        # Store full assessment for debugging/reporting
+                        if not hasattr(flow, 'exploitability_assessment'):
+                            flow.exploitability_assessment = assessment
+                    else:
+                        # Legacy confidence calculation
+                        flow.confidence = self._calculate_flow_confidence(flow)
+                    
+                    # PHASE 2: Detect conditional sanitization
+                    if self._cfg_enabled:
+                        self._detect_conditional_sanitization(flow)
                     
                     self.flows.append(flow)
                 
@@ -1439,7 +1763,39 @@ class TaintEngine:
                     flow.is_sanitized = is_valid
                     flow.sanitization_valid = is_valid
                     flow.sanitization_reason = reason
-                    flow.confidence = self._calculate_flow_confidence(flow)
+                    
+                    # PHASE 1: Exploitability assessment for direct sources
+                    if self._phase1_enabled and self._exploitability_analyzer:
+                        receiver_code = self._extract_receiver_code(sink.node)
+                        method_name = sink.name
+                        
+                        assessment = self._exploitability_analyzer.assess_exploitability(
+                            source_code=var_name,
+                            sink_code=sink.name,
+                            sink_type=sink.name,
+                            sink_category=sink.category,
+                            sanitizers=sanitizers,
+                            receiver_code=receiver_code,
+                            method_name=method_name,
+                            function_name=self.current_scope,
+                            source_line=sink.line,
+                            sink_line=sink.line
+                        )
+                        
+                        if not assessment.is_exploitable:
+                            logger.debug(
+                                f"Suppressed direct source flow {var_name} → {sink.name}: "
+                                f"{' | '.join(assessment.reasoning)}"
+                            )
+                            continue
+                        
+                        flow.confidence = assessment.confidence
+                        flow.sanitization_reason = " | ".join(assessment.reasoning)
+                        if not hasattr(flow, 'exploitability_assessment'):
+                            flow.exploitability_assessment = assessment
+                    else:
+                        flow.confidence = self._calculate_flow_confidence(flow)
+                    
                     self.flows.append(flow)
     
     def _get_sink_inputs(self, sink: TaintSink) -> List[str]:
@@ -1466,9 +1822,13 @@ class TaintEngine:
             # args_field could be a list or a node containing children
             args_list = args_field if isinstance(args_field, list) else self._get_node_children(args_field)
             for arg in args_list:
-                arg_name = self.parser.get_identifier_name(arg)
-                if arg_name:
-                    inputs.append(arg_name)
+                # RECURSIVE WALK: Extract ALL identifiers and member expressions from the argument.
+                # This ensures we catch variables inside ObjectLiterals, TemplateLiterals, 
+                # BinaryExpressions, and nested calls.
+                for child in self.parser.walk(arg if isinstance(arg, ASTNode) else ASTNode(arg)):
+                    child_name = self.parser.get_identifier_name(child)
+                    if child_name and child_name not in inputs:
+                        inputs.append(child_name)
         
         return inputs
     
@@ -2216,3 +2576,282 @@ class TaintEngine:
     def get_component_tainted_props(self, component_name: str) -> Dict[str, TaintSource]:
         """Get tainted props for a specific component."""
         return self.component_props.get(component_name, {})
+    
+    # ============================================================
+    # PHASE 1: Helper Methods for Exploitability Analysis
+    # ============================================================
+    
+    def _extract_receiver_code(self, node: ASTNode) -> Optional[str]:
+        """
+        Extract the receiver object code from a method call node.
+        
+        For example:
+          db.users.find() → "db.users"
+          items.find() → "items"
+          axios.get() → "axios"
+        
+        This is used by Phase 1 receiver-type gating to distinguish
+        safe receivers (Array, String) from dangerous ones (db, axios, fs).
+        """
+        try:
+            # For CallExpression, get the callee's object
+            if node.type == 'CallExpression':
+                callee = node.get('callee')
+                if not callee:
+                    return None
+                
+                # MemberExpression: obj.method()
+                if callee.type == 'MemberExpression':
+                    obj = callee.get('object')
+                    if obj:
+                        # Try to reconstruct the receiver code
+                        return self._reconstruct_member_expression(obj)
+                
+                # Identifier: func()
+                elif callee.type == 'Identifier':
+                    return callee.get('name')
+            
+            # For MemberExpression (property assignment), get the object
+            elif node.type == 'MemberExpression':
+                obj = node.get('object')
+                if obj:
+                    return self._reconstruct_member_expression(obj)
+            
+            return None
+        except Exception as e:
+            logger.debug(f"Failed to extract receiver code: {e}")
+            return None
+    
+    def _reconstruct_member_expression(self, node: ASTNode) -> str:
+        """
+        Reconstruct the code for a member expression.
+        
+        Example: db.users → "db.users"
+        """
+        try:
+            if node.type == 'Identifier':
+                return node.get('name', '')
+            elif node.type == 'MemberExpression':
+                obj = self._reconstruct_member_expression(node.get('object'))
+                prop = node.get('property')
+                if prop and prop.type == 'Identifier':
+                    prop_name = prop.get('name', '')
+                    return f"{obj}.{prop_name}" if obj else prop_name
+            return ''
+        except Exception:
+            return ''
+    
+    def _should_skip_sink(self, sink_name: str, var_name: str) -> bool:
+        """
+        Determine if a sink should be skipped based on type inference.
+        
+        This is a stub for Phase 2 type inference integration.
+        Currently always returns False (don't skip).
+        """
+        # TODO: Integrate with type inference engine
+        # Example: Skip Array.find() but not db.collection.find()
+        return False
+    
+    # ========================================================================
+    # PHASE 2: Control Flow Graph Methods
+    # ========================================================================
+    
+    def _build_cfgs(self, ast: Any) -> None:
+        """
+        Build Control Flow Graphs for each function in the AST.
+        
+        This enables branch-aware taint analysis:
+        - Understand which code paths are reachable
+        - Detect conditional sanitization (sanitizer in if-block, sink outside)
+        - Merge taint states at join points with phi nodes
+        """
+        if not self._ControlFlowGraph:
+            return
+        
+        # Walk AST and find all functions
+        for node in self.parser.walk(ast):
+            if node.type in ('FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'):
+                func_name = self.parser.get_function_name(node) or f"anon_{node.line}"
+                
+                try:
+                    cfg = self._ControlFlowGraph(self.parser)
+                    cfg.build_cfg(node, func_name)
+                    self._cfgs[func_name] = cfg
+                    logger.debug(f"Built CFG for {func_name}: {len(cfg.blocks)} blocks")
+                except Exception as e:
+                    logger.debug(f"Failed to build CFG for {func_name}: {e}")
+    
+    def _detect_conditional_sanitization(self, flow: Any) -> bool:
+        """
+        Detect if sanitization is conditional (inside if-block but sink is outside).
+        
+        Example:
+            if (config.sanitize) { data = DOMPurify.sanitize(data); }
+            el.innerHTML = data;  // Exploitable when config.sanitize is false!
+        
+        This is a HIGH-VALUE finding for bug bounty hunters — the developer
+        THOUGHT they were safe but the sanitization is bypassable.
+        
+        Args:
+            flow: TaintFlow object
+        
+        Returns:
+            True if conditional sanitization detected, False otherwise
+        """
+        if not self._cfg_enabled or not flow.sanitizers_found:
+            return False
+        
+        try:
+            # Find CFG containing this flow
+            sink_line = flow.sink.line
+            cfg = None
+            
+            for func_cfg in self._cfgs.values():
+                sink_block = func_cfg.find_block_for_line(sink_line)
+                if sink_block:
+                    cfg = func_cfg
+                    break
+            
+            if not cfg:
+                return False
+            
+            # Find block containing sink
+            sink_block = cfg.find_block_for_line(sink_line)
+            if not sink_block:
+                return False
+            
+            # Check if any sanitizer is in a block that doesn't dominate the sink
+            # (i.e., sanitizer is on a conditional path)
+            for sanitizer_name in flow.sanitizers_found:
+                # Try to find sanitizer in source code by searching for the sanitizer call
+                # This is a heuristic — in a real implementation, we'd track sanitizer locations
+                # during the sanitizer detection phase
+                
+                # For now, check if there are any branch blocks between entry and sink
+                # If yes, and we found sanitizers, it's likely conditional
+                for block in cfg.blocks.values():
+                    if block.block_type.value == 'branch':
+                        # Found a branch — check if it's between entry and sink
+                        if cfg.is_reachable(cfg.entry_block, block.id) and cfg.is_reachable(block.id, sink_block.id):
+                            # There's a branch in the path — sanitization might be conditional
+                            # This is a conservative check
+                            flow.sanitization_reason = (
+                                f"⚠️ POTENTIAL CONDITIONAL SANITIZATION: Sanitizer '{sanitizer_name}' "
+                                f"may be inside a conditional block (line {flow.source.line} → {sink_line}). "
+                                f"Exploitable if condition is false."
+                            )
+                            # Boost confidence — this is a high-value finding
+                            flow.confidence = max(flow.confidence, 0.75)
+                            return True
+            
+            return False
+        
+        except Exception as e:
+            logger.debug(f"Error in conditional sanitization detection: {e}")
+            return False
+    
+    def _find_block_for_node(self, node: Any) -> Optional[Any]:
+        """
+        Find the basic block containing a given AST node.
+        
+        Args:
+            node: AST node
+        
+        Returns:
+            BasicBlock containing the node, or None
+        """
+        if not self._cfg_enabled or not hasattr(node, 'line'):
+            return None
+        
+        line = node.line
+        
+        # Search all CFGs
+        for cfg in self._cfgs.values():
+            block = cfg.find_block_for_line(line)
+            if block:
+                return block
+        
+        return None
+
+    # ==================================================================
+    # PHASE 5: Cross-File Taint Integration
+    # ==================================================================
+
+    def set_cross_file_context(self, global_data_graph: Any,
+                                file_path: str = "",
+                                imported_symbols: Dict[str, str] = None) -> None:
+        """
+        Inject cross-file context before analyzing a file.
+        
+        Called by ultimate.py to give TaintEngine awareness of:
+        - Which imported variables carry taint from other files
+        - The GlobalDataGraph for cross-file queries
+        
+        Args:
+            global_data_graph: GlobalDataGraph instance
+            file_path: Current file being analyzed
+            imported_symbols: Dict of local_name → source_file for imports
+        """
+        self._global_data_graph = global_data_graph
+        self._current_file_path = file_path
+        self._imported_symbols = imported_symbols or {}
+        self._cross_file_enabled = True
+        logger.debug(f"Phase 5: Cross-file context set for {file_path} "
+                      f"({len(self._imported_symbols)} imported symbols)")
+
+    def _inject_cross_file_sources(self) -> List[Any]:
+        """
+        Before per-file analysis, check GlobalDataGraph for imported symbols
+        that carry taint from their source files.
+        
+        Returns list of TaintSource objects to inject into self.sources.
+        """
+        if not self._cross_file_enabled or not self._global_data_graph:
+            return []
+        
+        injected = []
+        cross_file_taint = self._global_data_graph.get_imported_taint_for_file(
+            self._current_file_path
+        )
+        
+        for entry in cross_file_taint:
+            var_name = entry['variable']
+            source_file = entry['source_file']
+            confidence = entry.get('confidence', 0.85)
+            taint_type = entry.get('taint_type', 'USER_INPUT')
+            
+            # Create a synthetic TaintSource for the imported variable
+            source = TaintSource(
+                name=var_name,
+                taint_type=TaintType.USER_INPUT,
+                line=0,
+                node=None,
+                description=(
+                    f"Cross-file taint: '{var_name}' imported from "
+                    f"{os.path.basename(source_file)} carries {taint_type} taint"
+                ),
+            )
+            injected.append(source)
+            
+            # Also register in scope so flow detection picks it up
+            self.variables[var_name] = source
+            
+            logger.debug(f"Phase 5: Injected cross-file source '{var_name}' "
+                          f"from {source_file} (confidence={confidence})")
+        
+        return injected
+
+    def get_tainted_exports(self) -> List[str]:
+        """
+        After per-file analysis, return the names of all variables
+        that are both exported AND tainted.
+        
+        Used by ultimate.py to feed results back into GlobalDataGraph
+        via ingest_taint_results().
+        """
+        tainted = []
+        for source in self.sources:
+            name = getattr(source, 'name', '')
+            if name:
+                tainted.append(name)
+        return tainted

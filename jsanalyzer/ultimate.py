@@ -6,13 +6,14 @@ Connects all modules for comprehensive JavaScript security analysis.
 import logging
 import asyncio
 import json
+import os
 from typing import List, Dict, Any, Optional, Set
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
 
 # Core
-from jsanalyzer.core.finding import Finding, Severity
+from jsanalyzer.core.finding import Finding, Severity, VulnerabilityType
 from jsanalyzer.core.config import Config
 
 # Recon
@@ -56,6 +57,8 @@ from jsanalyzer.analysis import (
     SemanticBusinessReasoner,
     # GLOBAL DATA GRAPH (cross-file symbol resolution)
     GlobalDataGraph,
+    # PHASE 5: Cross-File Module Resolution
+    ModuleResolver,
     # CONFIDENCE CALIBRATION
     ConfidenceCalibrator, calibrate_findings
 )
@@ -77,6 +80,9 @@ from jsanalyzer.reporting.graph_exporter import GraphExporter
 from jsanalyzer.recon.source_map import SourceReconstructor
 from jsanalyzer.reporting.spec_generator import SpecGenerator
 from jsanalyzer.poc_generator.hook_generator import HookScriptGenerator
+
+# Progress tracking
+from jsanalyzer.progress import progress_bar, progress_counter, phase_header, PhaseTimer
 
 # NEW: Advanced Validation Pipeline
 try:
@@ -168,15 +174,16 @@ def init_worker():
         CSSInjectionDetector(),  # CSS injection for data exfiltration
         MassAssignmentDetector(),  # Mass assignment / privilege escalation
         PathTraversalDetector(),  # Path traversal / LFI
-        # PHASE 5
-        BusinessLogicFuzzer(),
-        # CLAUDE-JS-REASONER — Semantic Business Logic Reasoning
-        SemanticBusinessReasoner(),
+        # PHASE 5 - TEMPORARILY DISABLED FOR DEBUGGING
+        # BusinessLogicFuzzer(),
+        # CLAUDE-JS-REASONER — Semantic Business Logic Reasoning (DISABLED - causes hang)
+        # SemanticBusinessReasoner(),
     ]
     _worker_initialized = True
     # Print to stderr for debugging on Linux
     import sys
-    print(f"[Worker] Initialized {len(_worker_detectors)} detectors", file=sys.stderr)
+    # Reduced verbose output - only log if debug enabled
+    logger.debug(f"[Worker] Initialized {len(_worker_detectors)} detectors")
 
 
 
@@ -232,7 +239,10 @@ class UltimateJSAnalyzer:
         ai_api_key: str = None,
         verify_enabled: bool = False,
         verify_rate_limit: float = 1.0,
-        verify_safe_mode: bool = False,  # NEW: Stealth mode
+        verify_safe_mode: bool = False,
+        max_file_size_mb: float = 5.0,  # Skip files larger than 5MB (likely minified)
+        fast_mode: bool = False,  # Run only critical detectors
+        max_workers: int = None,  # Auto-detect optimal worker count  # NEW: Stealth mode
         base_url: str = None,
         min_confidence: float = 60.0,  # Minimum confidence threshold (0-100)
         # OOB/Blind detection options
@@ -241,7 +251,9 @@ class UltimateJSAnalyzer:
         oob_server: str = None,
         oob_api_key: str = None,
         oob_wait_time: float = 30.0,
-        scan_profile = None  # ScanProfile enum (STRICT or HUNTER)
+        scan_profile = None,  # ScanProfile enum (STRICT or HUNTER)
+        ai_mode: str = "strict",  # AI validation mode: strict or advisory
+        cross_file: bool = False  # Enable inter-file taint analysis in scan/urls modes
     ):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -254,6 +266,8 @@ class UltimateJSAnalyzer:
         self.verify_safe_mode = verify_safe_mode  # NEW: Store safe mode setting
         self.base_url = base_url
         self.scan_profile = scan_profile  # Store scanning profile
+        self.ai_mode = ai_mode  # AI validation mode: strict or advisory
+        self.cross_file = cross_file  # Enable inter-file taint analysis
         
         # OOB/Blind detection configuration
         self.blind_detect_enabled = blind_detect_enabled
@@ -261,6 +275,11 @@ class UltimateJSAnalyzer:
         self.oob_server = oob_server
         self.oob_api_key = oob_api_key
         self.oob_wait_time = oob_wait_time
+        
+        # Performance settings
+        self.max_file_size_bytes = int(max_file_size_mb * 1024 * 1024)
+        self.fast_mode = fast_mode
+        self.max_workers = max_workers or min(8, (os.cpu_count() or 1) + 2)
 
         # Configuration object for Phase 3 integrations
         from jsanalyzer.core.config import Config
@@ -290,71 +309,84 @@ class UltimateJSAnalyzer:
         self.library_detector = LibraryDetector()
         self.deduplicator = Deduplicator()
         
-        # All vulnerability detectors (deduplicated and organized by severity)
-        self.detectors = [
-            # Critical/High Impact
-            DOMXSSDetector(),
-            SecretsDetector(),
-            AuthBypassDetector(),
-            PrototypePollutionDetector(),
-            TemplateInjectionDetector(),
-            EvalDetector(),  # Unsafe code execution (eval, innerHTML, dangerouslySetInnerHTML)
-            SSRFDetector(),  # Server-Side Request Forgery
-            
-            # High/Medium Impact
-            BusinessLogicDetector(),
-            OpenRedirectDetector(),
-            CORSDetector(),
-            ConfigurationDetector(),
-            MemoryLeakDetector(),
-            JWTDetector(),
-            CSRFDetector(),
-            PostMessageDetector(),
-            OAuthDetector(),  # OAuth/SSO vulnerabilities (missing state, PKCE, etc.)
-            
-            # Medium Impact
-            InfoDisclosureDetector(),
-            ReDoSDetector(),
-            WeakCryptoDetector(),
-            WebSocketDetector(),
-            LibraryCVEScanner(),
-            
-            # NEW HIGH-VALUE BUG BOUNTY DETECTORS (added for maximum payout potential)
-            IDORDetector(),           # IDOR - commonly $1,000-$10,000+ bounties
-            GraphQLDetector(),        # GraphQL vulns - $500-$5,000+ bounties
-            RaceConditionDetector(),  # Race conditions - $500-$25,000+ bounties
-            SensitiveDataFlowDetector(),  # Privacy/PII - $500-$10,000+ bounties
-            
-            # EXPERT-LEVEL ADVANCED DETECTORS (for maximum coverage)
-            NoSQLInjectionDetector(),      # MongoDB injection - $1,000-$15,000+ bounties
-            ServerSideJSInjectionDetector(), # RCE via Node.js - $10,000-$50,000+ bounties
-            SQLInjectionDetector(),
-            LDAPInjectionDetector(),
-            XPathInjectionDetector(),
-            XXEDetector(),  # NEW: XML External Entity - $500-$15,000+ bounties
+        # All vulnerability detectors (optimized for performance)
+        if self.fast_mode:
+            # Fast mode: Only critical/high-impact detectors (reduces analysis time by 60-70%)
+            self.detectors = [
+                DOMXSSDetector(),
+                SecretsDetector(),
+                AuthBypassDetector(),
+                PrototypePollutionDetector(),
+                IDORDetector(),
+                GraphQLDetector(),
+            ]
+            logger.info(f"🚀 Fast mode: Using {len(self.detectors)} critical detectors")
+        else:
+            # Full mode: All detectors
+            self.detectors = [
+                # Critical/High Impact
+                DOMXSSDetector(),
+                SecretsDetector(),
+                AuthBypassDetector(),
+                PrototypePollutionDetector(),
+                TemplateInjectionDetector(),
+                EvalDetector(),  # Unsafe code execution (eval, innerHTML, dangerouslySetInnerHTML)
+                SSRFDetector(),  # Server-Side Request Forgery
+                
+                # High/Medium Impact
+                BusinessLogicDetector(),
+                OpenRedirectDetector(),
+                CORSDetector(),
+                ConfigurationDetector(),
+                MemoryLeakDetector(),
+                JWTDetector(),
+                CSRFDetector(),
+                PostMessageDetector(),
+                OAuthDetector(),  # OAuth/SSO vulnerabilities (missing state, PKCE, etc.)
+                
+                # Medium Impact
+                InfoDisclosureDetector(),
+                ReDoSDetector(),
+                WeakCryptoDetector(),
+                WebSocketDetector(),
+                LibraryCVEScanner(),
+                
+                # NEW HIGH-VALUE BUG BOUNTY DETECTORS (added for maximum payout potential)
+                IDORDetector(),           # IDOR - commonly $1,000-$10,000+ bounties
+                GraphQLDetector(),        # GraphQL vulns - $500-$5,000+ bounties
+                RaceConditionDetector(),  # Race conditions - $500-$25,000+ bounties
+                SensitiveDataFlowDetector(),  # Privacy/PII - $500-$10,000+ bounties
+                
+                # EXPERT-LEVEL ADVANCED DETECTORS (for maximum coverage)
+                NoSQLInjectionDetector(),      # MongoDB injection - $1,000-$15,000+ bounties
+                ServerSideJSInjectionDetector(), # RCE via Node.js - $10,000-$50,000+ bounties
+                SQLInjectionDetector(),
+                LDAPInjectionDetector(),
+                XPathInjectionDetector(),
+                XXEDetector(),  # NEW: XML External Entity - $500-$15,000+ bounties
 
-            # PHASE 4: NEW ADVANCED DETECTORS (Bug Bounty Enhancement)
-            HTTPParameterPollutionDetector(),  # HTTP parameter pollution - $200-$2,500
-            CSSInjectionDetector(),  # CSS injection for data exfiltration - $500-$5,000
-            MassAssignmentDetector(),  # Mass assignment / privilege escalation - $1,000-$8,000
-            PathTraversalDetector(),  # Path traversal / LFI - $500-$10,000
+                # PHASE 4: NEW ADVANCED DETECTORS (Bug Bounty Enhancement)
+                HTTPParameterPollutionDetector(),  # HTTP parameter pollution - $200-$2,500
+                CSSInjectionDetector(),  # CSS injection for data exfiltration - $500-$5,000
+                MassAssignmentDetector(),  # Mass assignment / privilege escalation - $1,000-$8,000
+                PathTraversalDetector(),  # Path traversal / LFI - $500-$10,000
 
-            # PHASE 5: BUSINESS LOGIC FUZZER
-            BusinessLogicFuzzer(),
-            # CLAUDE-JS-REASONER — Semantic Business Logic Reasoning
-            SemanticBusinessReasoner(),
+                # PHASE 5: BUSINESS LOGIC FUZZER
+                BusinessLogicFuzzer(),
+                # CLAUDE-JS-REASONER — Semantic Business Logic Reasoning
+                SemanticBusinessReasoner(),
 
-            # Lower Impact but useful
-            SRIDetector(),  # Single instance (was duplicated)
-            TabnabbingDetector(),
-            ClickjackingDetector(),
-            EndpointDetector(),
-            AttributeInjectionDetector(),
-            DependencyAuditor()
-        ]
+                # Lower Impact but useful
+                SRIDetector(),  # Single instance (was duplicated)
+                TabnabbingDetector(),
+                ClickjackingDetector(),
+                EndpointDetector(),
+                AttributeInjectionDetector(),
+                DependencyAuditor()
+            ]
         
         # Validation & filtering
-        self.validation_manager = ValidationManager(min_confidence_threshold=self.min_confidence / 100.0)
+        self.validation_manager = ValidationManager(min_confidence_threshold=self.min_confidence / 100.0, ai_mode=self.ai_mode)
         self.fp_filter = FalsePositiveFilter(min_confidence=self.min_confidence)
         
         # Confidence calibrator for dynamic scoring
@@ -365,6 +397,11 @@ class UltimateJSAnalyzer:
 
         # Global data graph for cross-file symbol + taint resolution
         self.global_data_graph = GlobalDataGraph()
+
+        # PHASE 5: Module Resolver for cross-file analysis
+        self.module_resolver = ModuleResolver(
+            project_root=str(self.output_dir.parent) if self.output_dir.exists() else ""
+        )
 
         # REMOVED: ValidationPipeline & SemanticAnalyzer (never called, dead code)
         # These were initialized but never actually used in the validation flow
@@ -583,7 +620,8 @@ class UltimateJSAnalyzer:
                     for det in active_detectors:
                         det_name = det.__class__.__name__
                         if ctx_detector.should_skip_detector(det_name, exec_context):
-                            result["errors"].append(f"Context filter: Skipped {det_name} ({exec_context.value})")
+                            # Log skipped detectors as debug info, not errors
+                            logger.debug(f"Context filter: Skipped {det_name} ({exec_context.value})")
                             continue
                         filtered_detectors.append(det)
                     active_detectors = filtered_detectors
@@ -599,7 +637,8 @@ class UltimateJSAnalyzer:
                         
                         # Debug: Log which detector is starting (helps identify hangs)
                         import sys
-                        print(f"[Worker] Running {detector_name}...", file=sys.stderr, flush=True)
+                        # Minimal worker output - only show in debug mode
+                        logger.debug(f"[Worker] Running {detector_name}...")
                         
                         try:
                             # Pass AnalyzabilityContext to detectors that accept it
@@ -636,7 +675,7 @@ class UltimateJSAnalyzer:
 
         return result
 
-    def run_parallel_analysis(self, file_infos: List[Dict[str, str]], session_id: str, max_workers: int = 4) -> List[Finding]:
+    def run_parallel_analysis(self, file_infos: List[Dict[str, str]], session_id: str, max_workers: int = None) -> List[Finding]:
         """
         Run analysis in parallel (or single-threaded if JSANALYZER_SINGLE_THREAD=1).
         Args:
@@ -645,23 +684,66 @@ class UltimateJSAnalyzer:
         """
         import concurrent.futures
         import os
+        from pathlib import Path as _Path
         
         all_findings = []
         
+        # Filter out large files for performance — BUT support windowed analysis
+        filtered_files = []
+        windowed_files = []   # Large files that get windowed (±200 lines around sinks)
+        skipped_large = 0
+        
+        for file_info in file_infos:
+            file_path = file_info['path']
+            try:
+                file_size = os.path.getsize(file_path)
+                if file_size > self.max_file_size_bytes:
+                    # Phase 4: Instead of skipping, analyse sinks within ±200 line windows
+                    logger.debug(
+                        f"🔎 Large file ({file_size / 1024 / 1024:.1f}MB) — "
+                        f"using windowed analysis: {_Path(file_path).name}"
+                    )
+                    file_info['_windowed_only'] = True
+                    windowed_files.append(file_info)
+                    filtered_files.append(file_info)
+                else:
+                    filtered_files.append(file_info)
+            except Exception:
+                filtered_files.append(file_info)  # Include if we can't check size
+        
+        if windowed_files:
+            logger.info(
+                f"🔎 {len(windowed_files)} large files will use "
+                f"windowed sink analysis (±200 lines)"
+            )
+        
+        total_files = len(filtered_files)
+        if total_files == 0:
+            logger.warning("No files to analyze after filtering")
+            return []
+            
         from jsanalyzer.core.state_manager import StateManager
         state_manager = StateManager(str(self.output_dir), session_id)
         
-        # Check for single-threaded mode (useful for debugging Linux issues)
+        # Use optimal worker count
+        if max_workers is None:
+            max_workers = self.max_workers
+        
+        # Check for single-threaded mode (useful for debugging)
         single_thread = os.environ.get('JSANALYZER_SINGLE_THREAD', '').lower() in ('1', 'true', 'yes')
         
         if single_thread:
             logger.info("Running in single-threaded mode (JSANALYZER_SINGLE_THREAD=1)")
             # Initialize detectors manually for single thread
             init_worker()
-            # Single-threaded analysis
-            for info in file_infos:
+            # Single-threaded analysis with progress bar
+            pbar = progress_counter(total_files, desc="🔍 Analyzing files", unit="file")
+            for info in filtered_files:
                 file_path = info['path']
                 f_hash = info['hash']
+                file_name = _Path(file_path).name
+                if hasattr(pbar, 'set_postfix_str'):
+                    pbar.set_postfix_str(file_name[:40])
                 try:
                     result = self._analyze_single_file_parallel(file_path)
                     
@@ -685,12 +767,16 @@ class UltimateJSAnalyzer:
                     import traceback
                     logger.debug(traceback.format_exc())
                     state_manager.mark_failed(f_hash)
+                pbar.update(1)
+            pbar.close()
         else:
             # Parallel analysis with ProcessPoolExecutor
+            logger.info(f"🚀 Running parallel analysis with {max_workers} workers ({len(self.detectors)} detectors)")
             future_to_file = {}
             
+            pbar = progress_counter(total_files, desc="🔍 Analyzing files", unit="file")
             with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers, initializer=init_worker) as executor:
-                for info in file_infos:
+                for info in filtered_files:
                     file_path = info['path']
                     f_hash = info['hash']
                     future = executor.submit(self._analyze_single_file_parallel, file_path)
@@ -698,6 +784,9 @@ class UltimateJSAnalyzer:
 
                 for future in concurrent.futures.as_completed(future_to_file):
                     file_path, f_hash = future_to_file[future]
+                    file_name = _Path(file_path).name
+                    if hasattr(pbar, 'set_postfix_str'):
+                        pbar.set_postfix_str(file_name[:40])
                     try:
                         result = future.result()
                         
@@ -732,6 +821,8 @@ class UltimateJSAnalyzer:
                     except Exception as e:
                         logger.error(f"Analysis failed for {file_path}: {e}")
                         state_manager.mark_failed(f_hash)
+                    pbar.update(1)
+            pbar.close()
         
         state_manager.close()
         return all_findings
@@ -799,9 +890,7 @@ class UltimateJSAnalyzer:
         self.scope_filter.set_target_domain(domain)
         
         # ========== PHASE 1: RECON ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 1: RECONNAISSANCE")
-        logger.info("=" * 60)
+        logger.info(phase_header("RECONNAISSANCE", "1"))
         
         recon_result = self.recon_pipeline.run(
             domain=domain,
@@ -825,14 +914,12 @@ class UltimateJSAnalyzer:
             return result
         
         # ========== PHASE 2: PREPROCESSING ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 2: PREPROCESSING")
-        logger.info("=" * 60)
+        logger.info(phase_header("PREPROCESSING", "2"))
         
         # Library detection
         logger.info("Detecting libraries and Source Maps...")
         new_files = []
-        for js_path in js_files:
+        for js_path in progress_bar(js_files, desc="📚 Preprocessing", unit="file"):
             try:
                 # 1. Detect Libraries
                 with open(js_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -859,9 +946,7 @@ class UltimateJSAnalyzer:
         logger.info(f"Vulnerable libraries: {len(vulnerable_libs)}")
         
         # ========== PHASE 2.5: URL & SUBDOMAIN EXTRACTION ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 2.5: URL & SUBDOMAIN EXTRACTION")
-        logger.info("=" * 60)
+        logger.info(phase_header("URL & SUBDOMAIN EXTRACTION", "2.5"))
         
         try:
             url_extractor = URLExtractor(target_domain=domain)
@@ -905,9 +990,7 @@ class UltimateJSAnalyzer:
             result.stats["urls_extracted"] = 0
         
         # ========== PHASE 3: ANALYSIS ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 3: VULNERABILITY ANALYSIS")
-        logger.info("=" * 60)
+        logger.info(phase_header("VULNERABILITY ANALYSIS", "3"))
         
         
         from jsanalyzer.core.state_manager import StateManager
@@ -918,7 +1001,7 @@ class UltimateJSAnalyzer:
             processed_hashes = state_manager.get_processed_hashes()
         
         files_to_scan = []
-        for js_path in js_files:
+        for js_path in progress_bar(js_files, desc="📋 Hashing files", unit="file"):
             try:
                 # Need to read file to hash it for accurate tracking
                 # For local files this is expensive but necessary for robustness
@@ -952,16 +1035,15 @@ class UltimateJSAnalyzer:
         
         result.stats["raw_findings"] = len(all_findings)
         logger.info(f"Raw findings: {len(all_findings)}")
+        # Note: raw_findings stat set here, not duplicated
         
         # ========== PHASE 3.5: INTER-FILE TAINT ANALYSIS ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 3.5: INTER-FILE TAINT ANALYSIS")
-        logger.info("=" * 60)
+        logger.info(phase_header("INTER-FILE TAINT ANALYSIS", "3.5"))
         
         try:
             # Build file content map for inter-file analysis
             file_contents = {}
-            for js_path in js_files:
+            for js_path in progress_bar(js_files, desc="📖 Reading files", unit="file"):
                 try:
                     with open(js_path, 'r', encoding='utf-8', errors='ignore') as f:
                         file_contents[str(js_path)] = f.read()
@@ -1082,11 +1164,81 @@ This vulnerability spans multiple files, making it harder to detect manually.
         except Exception as e:
             logger.warning(f"Global data graph phase failed: {e}")
             result.stats["global_graph_tainted_exports"] = 0
+
+        # ========== PHASE 5: CROSS-FILE ANALYSIS (Module Resolution + Taint Propagation) ==========
+        try:
+            logger.info(phase_header("CROSS-FILE ANALYSIS", "3.7"))
+            
+            # Build file index for ModuleResolver
+            all_js_paths = [str(p) for p in js_files]
+            self.module_resolver.set_file_index(all_js_paths)
+            
+            # Build module dependency graph
+            dependencies, adjacency = self.module_resolver.build_dependency_graph(file_contents)
+            
+            # Detect circular imports (security-relevant)
+            circular = self.module_resolver.detect_circular_imports(adjacency)
+            if circular:
+                logger.warning(f"Circular imports detected: {len(circular)} cycles")
+            
+            # Generate cross-file findings from GlobalDataGraph 
+            cross_file_findings = self.global_data_graph.get_cross_file_findings()
+            
+            # Convert to proper Finding objects
+            from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location
+            for cf_finding in cross_file_findings:
+                if cf_finding['confidence'] < 0.5:
+                    continue  # Skip low-confidence flows
+                    
+                finding = Finding(
+                    vulnerability_type=VulnerabilityType.DOM_XSS,
+                    severity=Severity.MEDIUM if cf_finding['hop_count'] > 2 else Severity.HIGH,
+                    title=f"Cross-File Taint: {cf_finding['source_symbol']} → {cf_finding['dest_symbol']}",
+                    description=(
+                        f"**Cross-File Taint Propagation Detected**\n\n"
+                        f"Tainted data flows across {cf_finding['hop_count']} file(s).\n\n"
+                        f"**Source:** `{os.path.basename(cf_finding['source_file'])}` → "
+                        f"`{cf_finding['source_symbol']}` ({cf_finding['source_taint_type']})\n\n"
+                        f"**Sink:** `{os.path.basename(cf_finding['dest_file'])}` → "
+                        f"`{cf_finding['dest_symbol']}`\n\n"
+                        f"**Import Type:** {cf_finding['edge_kind']}\n\n"
+                        f"Cross-file vulnerabilities are harder to detect manually "
+                        f"and often missed in code review."
+                    ),
+                    location=Location(
+                        file_path=cf_finding['dest_file'],
+                        line_start=0,
+                        line_end=0
+                    ),
+                    ast_score=cf_finding['confidence'],
+                    context_score=0.8,
+                    exploit_score=0.85
+                )
+                finding.metadata['cross_file'] = True
+                finding.metadata['source_file'] = cf_finding['source_file']
+                finding.metadata['hop_count'] = cf_finding['hop_count']
+                finding.metadata['phase5'] = True
+                all_findings.append(finding)
+            
+            # Stats
+            resolver_stats = self.module_resolver.get_stats()
+            result.stats['phase5_dependencies'] = len(dependencies)
+            result.stats['phase5_circular_imports'] = len(circular)
+            result.stats['phase5_cross_file_findings'] = len(cross_file_findings)
+            result.stats['phase5_resolver_stats'] = resolver_stats
+            
+            logger.info(
+                f"Phase 5: {len(dependencies)} module deps, "
+                f"{len(cross_file_findings)} cross-file findings, "
+                f"{len(circular)} circular imports"
+            )
+            
+        except Exception as e:
+            logger.warning(f"Phase 5 cross-file analysis failed: {e}")
+            result.stats['phase5_cross_file_findings'] = 0
         
         # ========== PHASE 4: VALIDATION ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 4: THREE-GATE VALIDATION")
-        logger.info("=" * 60)
+        logger.info(phase_header("THREE-GATE VALIDATION", "4"))
         
         validated = self.validation_manager.validate_all(all_findings)
         result.stats["after_validation"] = len(validated)
@@ -1095,16 +1247,14 @@ This vulnerability spans multiple files, making it harder to detect manually.
         # AI Validation (optional)
         if self.ai_enabled and self.ai_api_key:
             logger.info("Running AI validation...")
-            ai_manager = ValidationManager(ai_enabled=True, api_key=self.ai_api_key)
+            ai_manager = ValidationManager(ai_enabled=True, api_key=self.ai_api_key, ai_mode=self.ai_mode)
             validated = ai_manager.validate_all(validated)
             result.stats["after_ai"] = len(validated)
             logger.info(f"After AI: {len(validated)}")
 
         # ========== PHASE 4.3: DEDUPLICATION ==========
         if self.config.enable_deduplication:
-            logger.info("\n" + "=" * 60)
-            logger.info("PHASE 4.3: CROSS-SCAN DEDUPLICATION")
-            logger.info("=" * 60)
+            logger.info(phase_header("CROSS-SCAN DEDUPLICATION", "4.3"))
 
             try:
                 from jsanalyzer.collection.finding_deduplicator import FindingDeduplicator
@@ -1130,11 +1280,11 @@ This vulnerability spans multiple files, making it harder to detect manually.
 
         # ========== PHASE 4.4: WEBHOOK NOTIFICATIONS ==========
         if self.config.notifications.enabled:
-            logger.info("\n" + "=" * 60)
-            logger.info("PHASE 4.4: SENDING WEBHOOK NOTIFICATIONS")
-            logger.info("=" * 60)
+            logger.info(phase_header("SENDING WEBHOOK NOTIFICATIONS", "4.4"))
 
             try:
+                # FIXED: Don't mix asyncio.run() with existing event loop
+                # asyncio.run() creates NEW loop which conflicts on Python 3.10+
                 import asyncio
                 from jsanalyzer.integrations.webhooks import WebhookNotifier
 
@@ -1150,11 +1300,13 @@ This vulnerability spans multiple files, making it harder to detect manually.
                 if high_severity:
                     logger.info(f"Sending {len(high_severity)} notifications to {self.config.notifications.platform}...")
 
-                    # Run async notifications
+                    # FIXED: Use asyncio.get_event_loop() consistently, not asyncio.run()
+                    # asyncio.run() creates a NEW event loop which conflicts with existing one
                     loop = asyncio.get_event_loop()
                     for finding in high_severity:
                         loop.run_until_complete(notifier.notify_finding(finding))
-                        asyncio.run(asyncio.sleep(0.5))  # Small delay to avoid rate limiting
+                        # Use loop.run_until_complete for sleep as well
+                        loop.run_until_complete(asyncio.sleep(0.5))  # Small delay to avoid rate limiting
 
                     logger.info(f"✓ Sent {len(high_severity)} webhook notifications")
                 else:
@@ -1165,15 +1317,13 @@ This vulnerability spans multiple files, making it harder to detect manually.
 
         
         # ========== PHASE 4.5: CONFIDENCE CALIBRATION ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 4.5: CONFIDENCE CALIBRATION")
-        logger.info("=" * 60)
+        logger.info(phase_header("CONFIDENCE CALIBRATION", "4.5"))
 
         try:
             # Use enhanced calibrator that checks per-finding context metadata
             calibrator = ConfidenceCalibrator()
             calibrated = []
-            for finding in validated:
+            for finding in progress_bar(validated, desc="🎯 Calibrating", unit="finding"):
                 calibrated.append(calibrator.calibrate(finding))
 
             # Log calibration stats
@@ -1203,9 +1353,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
             logger.debug(f"Within-scan deduplication failed: {e}")
         
         # ========== PHASE 5: FALSE POSITIVE FILTER ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 5: FALSE POSITIVE FILTERING")
-        logger.info("=" * 60)
+        logger.info(phase_header("FALSE POSITIVE FILTERING", "5"))
         
         final_findings = self.fp_filter.filter(validated)
         result.findings = final_findings
@@ -1217,9 +1365,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         
         # ========== PHASE 5.5: ACTIVE VERIFICATION (OPTIONAL) ==========
         if self.verify_enabled:
-            logger.info("\n" + "=" * 60)
-            logger.info("PHASE 5.5: ACTIVE VERIFICATION")
-            logger.info("=" * 60)
+            logger.info(phase_header("ACTIVE VERIFICATION", "5.5"))
             
             final_findings = self._run_verification(
                 final_findings,
@@ -1235,9 +1381,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         
         # ========== PHASE 5.6: BLIND/OOB DETECTION (OPTIONAL) ==========
         if self.blind_detect_enabled:
-            logger.info("\n" + "=" * 60)
-            logger.info("PHASE 5.6: BLIND/OOB VULNERABILITY DETECTION")
-            logger.info("=" * 60)
+            logger.info(phase_header("BLIND/OOB VULNERABILITY DETECTION", "5.6"))
             
             final_findings = self._run_blind_verification(
                 final_findings,
@@ -1253,12 +1397,10 @@ This vulnerability spans multiple files, making it harder to detect manually.
                 logger.warning(f"🔴 BLIND VULNS CONFIRMED: {blind_confirmed}")
         
         # ========== PHASE 6: POC GENERATION ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 6: POC GENERATION")
-        logger.info("=" * 60)
+        logger.info(phase_header("POC GENERATION", "6"))
         
         poc_count = 0
-        for finding in final_findings:
+        for finding in progress_bar(final_findings, desc="🧪 Generating POCs", unit="poc"):
             try:
                 self.poc_generator.generate(finding)
                 poc_count += 1
@@ -1269,9 +1411,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         logger.info(f"POCs generated: {poc_count}")
         
         # ========== PHASE 7: REPORTING ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 7: REPORT GENERATION")
-        logger.info("=" * 60)
+        logger.info(phase_header("REPORT GENERATION", "7"))
         
         self.reporter.set_excluded_findings(self.fp_filter.get_excluded())
         
@@ -1317,9 +1457,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         self.hook_generator.generate(domain)
         
         # ========== PHASE 8: GRAPH DATABASE EXPORT ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 8: GRAPH DATABASE EXPORT")
-        logger.info("=" * 60)
+        logger.info(phase_header("GRAPH DATABASE EXPORT", "8"))
         
         try:
             # Add files to graph
@@ -1446,9 +1584,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         logger.info(f"Scanning {len(js_files)} JavaScript files...")
         
         # ========== URL & SUBDOMAIN EXTRACTION (local scan) ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("URL & SUBDOMAIN EXTRACTION")
-        logger.info("=" * 60)
+        logger.info(phase_header("URL & SUBDOMAIN EXTRACTION"))
         
         # Get target domain from scope filter if available
         target_domain = getattr(self.scope_filter, 'target_domain', None)
@@ -1501,7 +1637,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         if resume:
             processed_hashes = state_manager.get_processed_hashes()
             
-        for js_path in js_files:
+        for js_path in progress_bar(js_files, desc="📋 Hashing files", unit="file"):
             try:
                 with open(js_path, 'r', encoding='utf-8', errors='ignore') as f:
                     content = f.read()
@@ -1516,15 +1652,62 @@ This vulnerability spans multiple files, making it harder to detect manually.
         state_manager.close()
         all_findings = self.run_parallel_analysis(files_to_scan, "local")
 
+        # ========== INTER-FILE TAINT ANALYSIS (Phase 3) ==========
+        if self.deep_mode or self.cross_file:
+            logger.info(phase_header("INTER-FILE TAINT ANALYSIS (scan_files)", "3.5"))
+            try:
+                file_contents = {}
+                for f_info in files_to_scan:
+                    fpath = f_info['path'] if isinstance(f_info, dict) else str(f_info)
+                    try:
+                        with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
+                            file_contents[fpath] = f.read()
+                    except Exception as e:
+                        logger.warning(f"Failed to read {fpath} for inter-file analysis: {e}")
+
+                cross_file_flows = self.inter_file_analyzer.analyze_files(file_contents)
+
+                for flow in cross_file_flows:
+                    cross_file_finding = Finding(
+                        vulnerability_type=VulnerabilityType.DOM_XSS,
+                        severity=Severity.HIGH,
+                        title=f"Cross-File Taint Flow: {flow.source_export} → {flow.sink_expression}",
+                        description=(
+                            f"**Inter-Module Vulnerability Detected**\n\n"
+                            f"**Source:** `{flow.source_file}` (line {flow.source_line})\n"
+                            f"- Export: `{flow.source_export}`\n\n"
+                            f"**Sink:** `{flow.sink_file}` (line {flow.sink_line})\n"
+                            f"- Expression: `{flow.sink_expression}`\n\n"
+                            f"**Import Chain:** {' → '.join(flow.import_chain)}"
+                        ),
+                        location=Location(
+                            file_path=flow.sink_file,
+                            line_start=flow.sink_line,
+                            line_end=flow.sink_line
+                        ),
+                        ast_score=flow.confidence / 100.0,
+                        context_score=0.8,
+                        exploit_score=0.85
+                    )
+                    cross_file_finding.metadata['cross_file'] = True
+                    cross_file_finding.metadata['source_file'] = flow.source_file
+                    all_findings.append(cross_file_finding)
+
+                inter_file_report = self.inter_file_analyzer.get_report()
+                result.stats["inter_file_flows"] = len(cross_file_flows)
+                result.stats["tainted_exports"] = inter_file_report.get("tainted_exports", 0)
+                logger.info(f"Cross-file flows detected: {len(cross_file_flows)}")
+            except Exception as e:
+                logger.warning(f"Inter-file analysis failed: {e}")
+                result.stats["inter_file_flows"] = 0
+
         # ========== EARLY DEDUPLICATION (Before AI to save API credits!) ==========
         # CRITICAL: Deduplicate BEFORE AI validation to avoid:
         # - Sending 22,114 findings to AI when 99.96% are duplicates
         # - Wasting API credits on duplicate findings
         # - Iterating through 22k findings just to check cache
         # - Hitting rate limits unnecessarily
-        logger.info("\n" + "=" * 60)
-        logger.info("DEDUPLICATION (Before AI Validation)")
-        logger.info("=" * 60)
+        logger.info(phase_header("DEDUPLICATION (Before AI Validation)"))
         try:
             from jsanalyzer.collection.finding_deduplicator import FindingDeduplicator
             early_dedup = FindingDeduplicator()
@@ -1536,9 +1719,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
             logger.warning(f"Early deduplication failed: {e}")
 
         # UPGRADE: Use Next-Gen AI Validation Engine with Chain-of-Thought
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 4: NEXT-GEN AI VALIDATION (Chain-of-Thought)")
-        logger.info("=" * 60)
+        logger.info(phase_header("NEXT-GEN AI VALIDATION (Chain-of-Thought)", "4"))
         
         ai_engine = AIValidationEngine()
         if self.ai_enabled and self.ai_api_key and ai_engine.is_enabled():
@@ -1586,9 +1767,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         # and avoid processing thousands of duplicates through expensive operations
 
         # ========== PHASE 7: WEAPONIZATION (Exploitability + Smart Payloads) ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 7: WEAPONIZATION (Exploitability Scoring + Smart Payloads)")
-        logger.info("=" * 60)
+        logger.info(phase_header("WEAPONIZATION (Exploitability Scoring + Smart Payloads)", "7"))
         
         # Import Phase 7 modules
         from jsanalyzer.analysis.exploitability_scorer import score_findings
@@ -1613,9 +1792,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
             validated.extend(chains)
         
         # ========== PHASE 8: ATTACK SURFACE MAPPING ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("PHASE 8: ATTACK SURFACE MAPPING")
-        logger.info("=" * 60)
+        logger.info(phase_header("ATTACK SURFACE MAPPING", "8"))
         
         # Import Phase 8 modules
         from jsanalyzer.analysis.flow_graph_analyzer import analyze_flow_graph
@@ -1648,15 +1825,19 @@ This vulnerability spans multiple files, making it harder to detect manually.
         
         # Add privilege escalation risks to findings
         for risk in auth_report.privilege_escalation_risks:
+            # FIXED: Use proper Finding constructor with location parameter
             validated.append(Finding(
                 title=risk['title'],
                 description=risk['description'],
                 severity=Severity.HIGH if risk['severity'] == 'HIGH' else Severity.CRITICAL,
-                confidence=85,
+                ast_score=0.85,  # Use score fields instead of 'confidence'
+                context_score=0.85,
                 vulnerability_type=VulnerabilityType.AUTH_BYPASS,
-                file_path=risk['file'],
-                line_start=risk['line'],
-                line_end=risk['line']
+                location=Location(
+                    file_path=risk['file'],
+                    line_start=risk['line'],
+                    line_end=risk['line']
+                )
             ))
         
         logger.info(f"✅ Attack Surface Mapping Complete")
@@ -1679,9 +1860,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         
         # ========== ACTIVE VERIFICATION (if enabled) ==========
         if self.verify_enabled:
-            logger.info("\n" + "=" * 60)
-            logger.info("ACTIVE VERIFICATION")
-            logger.info("=" * 60)
+            logger.info(phase_header("ACTIVE VERIFICATION"))
             
             if not self.base_url:
                 logger.warning("⚠️  --base-url not provided. Endpoint verification skipped.")
@@ -1709,12 +1888,10 @@ This vulnerability spans multiple files, making it harder to detect manually.
         }
         
         # ========== POC GENERATION ==========
-        logger.info("\n" + "=" * 60)
-        logger.info("POC GENERATION")
-        logger.info("=" * 60)
+        logger.info(phase_header("POC GENERATION"))
         
         poc_count = 0
-        for finding in final_findings:
+        for finding in progress_bar(final_findings, desc="🧪 Generating POCs", unit="poc"):
             try:
                 self.poc_generator.generate(finding)
                 poc_count += 1
@@ -1882,6 +2059,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
             
             with ThreadPoolExecutor(max_workers=threads) as executor:
                 futures = {executor.submit(download_js, url): url for url in urls}
+                pbar = progress_counter(len(urls), desc="📥 Downloading JS", unit="file")
                 for future in as_completed(futures):
                     filepath, url, status = future.result()
                     if filepath:
@@ -1890,6 +2068,8 @@ This vulnerability spans multiple files, making it harder to detect manually.
                             logger.debug(f"✓ {url}")
                     else:
                         logger.warning(f"✗ {url}: {status}")
+                    pbar.update(1)
+                pbar.close()
             
             logger.info(f"📥 Downloaded {len(downloaded_files)}/{len(urls)} files")
         else:
@@ -1927,6 +2107,55 @@ This vulnerability spans multiple files, making it harder to detect manually.
         
         result.stats["raw_findings"] = len(all_findings)
         logger.info(f"Raw findings: {len(all_findings)}")
+
+        # ========== INTER-FILE TAINT ANALYSIS (Phase 3) ==========
+        if self.deep_mode or self.cross_file:
+            logger.info(phase_header("INTER-FILE TAINT ANALYSIS (scan_urls)", "3.5"))
+            try:
+                file_contents = {}
+                for f_info in files_to_scan:
+                    fpath = f_info['path'] if isinstance(f_info, dict) else str(f_info)
+                    try:
+                        with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
+                            file_contents[fpath] = f.read()
+                    except Exception as e:
+                        logger.warning(f"Failed to read {fpath} for inter-file analysis: {e}")
+
+                cross_file_flows = self.inter_file_analyzer.analyze_files(file_contents)
+
+                for flow in cross_file_flows:
+                    cross_file_finding = Finding(
+                        vulnerability_type=VulnerabilityType.DOM_XSS,
+                        severity=Severity.HIGH,
+                        title=f"Cross-File Taint Flow: {flow.source_export} → {flow.sink_expression}",
+                        description=(
+                            f"**Inter-Module Vulnerability Detected**\n\n"
+                            f"**Source:** `{flow.source_file}` (line {flow.source_line})\n"
+                            f"- Export: `{flow.source_export}`\n\n"
+                            f"**Sink:** `{flow.sink_file}` (line {flow.sink_line})\n"
+                            f"- Expression: `{flow.sink_expression}`\n\n"
+                            f"**Import Chain:** {' → '.join(flow.import_chain)}"
+                        ),
+                        location=Location(
+                            file_path=flow.sink_file,
+                            line_start=flow.sink_line,
+                            line_end=flow.sink_line
+                        ),
+                        ast_score=flow.confidence / 100.0,
+                        context_score=0.8,
+                        exploit_score=0.85
+                    )
+                    cross_file_finding.metadata['cross_file'] = True
+                    cross_file_finding.metadata['source_file'] = flow.source_file
+                    all_findings.append(cross_file_finding)
+
+                inter_file_report = self.inter_file_analyzer.get_report()
+                result.stats["inter_file_flows"] = len(cross_file_flows)
+                result.stats["tainted_exports"] = inter_file_report.get("tainted_exports", 0)
+                logger.info(f"Cross-file flows detected: {len(cross_file_flows)}")
+            except Exception as e:
+                logger.warning(f"Inter-file analysis failed: {e}")
+                result.stats["inter_file_flows"] = 0
         
         # Validate and filter
         logger.info("Running Three-Gate validation...")
@@ -1937,7 +2166,7 @@ This vulnerability spans multiple files, making it harder to detect manually.
         # AI validation if enabled
         if self.ai_enabled and self.ai_api_key:
             logger.info("Running AI validation...")
-            ai_manager = ValidationManager(ai_enabled=True, api_key=self.ai_api_key)
+            ai_manager = ValidationManager(ai_enabled=True, api_key=self.ai_api_key, ai_mode=self.ai_mode)
             validated = ai_manager.validate_all(validated)
             result.stats["after_ai"] = len(validated)
             logger.info(f"After AI: {len(validated)}")
@@ -1975,9 +2204,14 @@ This vulnerability spans multiple files, making it harder to detect manually.
         """Run all detectors on code."""
         findings: List[Finding] = []
         
+        # FIXED: Create ParsedFile instead of passing raw string
+        from jsanalyzer.analysis.ast_parser import ASTParser
+        parser = ASTParser()
+        parsed_file = parser.parse(code, file_path=file_path)
+        
         for detector in self.detectors:
             try:
-                results = detector.detect(code, file_path)
+                results = detector.detect(parsed_file, file_path)
                 findings.extend(results)
             except Exception as e:
                 logger.debug(f"{detector.__class__.__name__} error: {e}")

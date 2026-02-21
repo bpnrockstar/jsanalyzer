@@ -335,9 +335,17 @@ SSRF can lead to:
         lines.append("| File | Findings | Severity |")
         lines.append("|------|----------|----------|")
         
+        severity_order = {
+            Severity.CRITICAL: 5,
+            Severity.HIGH: 4,
+            Severity.MEDIUM: 3,
+            Severity.LOW: 2,
+            Severity.INFO: 1
+        }
+        
         for file_path in sorted(files):
             file_findings = [f for f in findings if f.location and f.location.file_path == file_path]
-            max_severity = max((f.severity for f in file_findings), default=Severity.LOW)
+            max_severity = max((f.severity for f in file_findings), key=lambda s: severity_order.get(s, 0)) if file_findings else Severity.LOW
             lines.append(f"| `{file_path}` | {len(file_findings)} | {max_severity.value.upper()} |")
         
         lines.append("")

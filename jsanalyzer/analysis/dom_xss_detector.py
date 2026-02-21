@@ -9,7 +9,7 @@ Enhanced with:
 """
 
 import logging
-from typing import List, Optional, Any, Set
+from typing import List, Optional, Any, Set, Dict
 from dataclasses import dataclass
 
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location, GateResult
@@ -17,6 +17,7 @@ from jsanalyzer.analysis.taint_engine import TaintEngine, TaintFlow, TaintType, 
 from jsanalyzer.analysis.inverse_taint_engine import InverseTaintEngine
 from jsanalyzer.analysis.call_graph import CallGraph
 from jsanalyzer.analysis.symbolic_executor import ExecutionState
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,8 @@ class DOMXSSDetector:
         self._is_minified = False
         self._is_webpack = False
         self._webpack_runtime_lines = (0, 0)
+        self._sink_validator: Optional[UniversalSinkValidator] = None
+        self._query_engine: Optional[ASTQueryEngine] = None
 
     def detect(self, parsed_file: Any, symbolic_state: Optional[ExecutionState] = None, context=None) -> List[Finding]:
         """
@@ -79,11 +82,22 @@ class DOMXSSDetector:
         if not parsed_file.ast:
             return findings
 
+        # Initialize AST Query Engine if possible
+        try:
+            self._query_engine = ASTQueryEngine(parsed_file.ast, self.source_code, ASTParser())
+        except Exception:
+            self._query_engine = None
+
         # Build call graph uses AST
         self.call_graph = CallGraph().build(parsed_file.ast)
 
         # Run taint analysis using shared AST, pass context
         flows = self.taint_engine.analyze(parsed_file, context=context)
+        
+        # SHARE RESULTS: Attach all flows to parsed_file so downstream detectors (SSRF, etc.)
+        # can reuse them without re-running the expensive taint analysis.
+        if not hasattr(parsed_file, '_taint_flows') or not parsed_file._taint_flows:
+            parsed_file._taint_flows = flows
 
         # Filter to XSS-related flows
         # CRITICAL FIX: Include 'sanitizer_bypass' category
@@ -114,12 +128,23 @@ class DOMXSSDetector:
         source_line = flow.source.line
         sink_line = flow.sink.line
         
-        # Get code snippets
+        # Get enhanced code context (5 lines before/after)
         lines = self.source_code.split('\n')
         source_code = lines[source_line - 1] if source_line <= len(lines) else ""
         sink_code = lines[sink_line - 1] if sink_line <= len(lines) else ""
         
-        snippet = f"Source (L{source_line}): {source_code.strip()}\nSink (L{sink_line}): {sink_code.strip()}"
+        # Enhanced context: show 3 lines before and after the sink for better review
+        sink_context_start = max(0, sink_line - 4)
+        sink_context_end = min(len(lines), sink_line + 3)
+        context_lines = []
+        for i in range(sink_context_start, sink_context_end):
+            marker = " → " if (i + 1) == sink_line else "   "
+            context_lines.append(f"{marker}L{i+1:3d}: {lines[i].strip()}")
+        
+        enhanced_snippet = f"Source (L{source_line}): {source_code.strip()}\n\nSink Context:\n" + "\n".join(context_lines)
+        
+        # Detect real user input evidence
+        user_input_path = self._trace_user_input_path(flow)
         
         return Finding(
             vulnerability_type=VulnerabilityType.DOM_XSS,
@@ -134,54 +159,117 @@ class DOMXSSDetector:
                 file_path=file_path,
                 line_start=source_line,
                 line_end=sink_line,
-                code_snippet=snippet
+                code_snippet=enhanced_snippet
             ),
             metadata={
                 "source": flow.source.name,
                 "sink": flow.sink.name,
                 "source_type": flow.source.taint_type.value,
-                "sink_category": flow.sink.category
+                "sink_category": flow.sink.category,
+                "is_minified_file": self._is_minified,
+                "is_webpack_bundle": self._is_webpack,
+                "user_input_path": user_input_path,
+                "enhanced_sanitization": self._check_enhanced_sanitization(flow),
+                "sanitization_valid": flow.sanitization_valid if hasattr(flow, 'sanitization_valid') else True,
+                "sanitization_reason": getattr(flow, 'sanitization_reason', "")
             }
         )
     
     def _gate1_ast_pattern(self, finding: Finding, flow: TaintFlow) -> Finding:
         """
-        Gate 1: AST Pattern Detection with source-quality scoring.
-        Score the SOURCE based on evidence strength.
+        Gate 1: AST Pattern Detection with enhanced source-quality scoring.
+        Score the SOURCE based on evidence strength and real user input detection.
         """
         score = 0.0
         source_name = flow.source.name
         source_type = flow.source.taint_type
 
-        # URL sources: highest confidence - directly user-controlled
-        if source_type == TaintType.URL:
-            score = 1.0
-        # PostMessage: high confidence - external origin
-        elif source_type == TaintType.POSTMESSAGE:
-            score = 0.9
-        # Storage: good confidence - could be tampered
-        elif source_type == TaintType.STORAGE:
-            score = 0.85
-        # DOM: medium-high - user can influence DOM values
-        elif source_type == TaintType.DOM:
-            score = 0.75
-        # User input (confirmed entry-point param): medium
-        elif source_type == TaintType.USER_INPUT:
-            score = 0.7
-        # Unknown: low for minified, medium otherwise
-        elif source_type == TaintType.UNKNOWN:
-            if self._is_minified and len(source_name) <= 2:
-                score = 0.15  # Single-letter var in minified = very weak evidence
-            elif self._is_minified:
-                score = 0.3
+        # ENHANCEMENT: Use Universal Sink Validator for centralized validation
+        if self._sink_validator:
+            validation_result = self._sink_validator.is_sink_user_controlled(
+                line_number=flow.sink.line,
+                sink_name=flow.sink.name,
+                variable_names=[source_name],
+                code_context=None  # Will be auto-extracted
+            )
+            
+            if validation_result.is_user_controlled:
+                # Universal validator confirmed user input
+                score = validation_result.confidence  # Use validator's confidence directly
+                validation_evidence = {
+                    "validation_method": "universal_sink_validator",
+                    "evidence_type": validation_result.evidence_type,
+                    "evidence_details": validation_result.evidence_details,
+                    "user_input_source": validation_result.user_input_source,
+                    "sanitization_found": validation_result.sanitization_found,
+                    "universal_validator_confidence": validation_result.confidence
+                }
             else:
-                score = 0.5
+                # Universal validator says no user input - very low score
+                score = 0.1
+                validation_evidence = {
+                    "validation_method": "universal_sink_validator", 
+                    "evidence_type": "no_user_input",
+                    "evidence_details": validation_result.evidence_details,
+                    "universal_validator_confidence": 0.0
+                }
         else:
-            score = 0.5
+            # Fallback to legacy validation logic
+            validation_evidence = {"validation_method": "legacy_ast_pattern"}
+            
+            # ENHANCEMENT: Only treat known user input sources as high confidence
+            real_user_input_sources = {
+                'location.hash', 'location.search', 'location.href', 'location.pathname',
+                'document.URL', 'document.referrer', 'window.name', 
+                'event.data', 'e.data',  # postMessage
+                'element.value', 'e.target.value', 'event.target.value',  # form inputs
+                'req.body', 'req.query', 'req.params', 'request.body', 'request.query',
+                'useParams', 'useSearchParams', 'router.query', '$route.params'
+            }
+            
+            is_real_user_input = any(src in source_name for src in real_user_input_sources)
+            
+            # URL sources: highest confidence if real user input
+            if source_type == TaintType.URL and is_real_user_input:
+                score = 1.0
+            elif source_type == TaintType.URL:
+                score = 0.6  # Generic URL property, lower confidence
+            # PostMessage: high confidence - external origin
+            elif source_type == TaintType.POSTMESSAGE:
+                score = 0.9
+            # Storage: good confidence - could be tampered
+            elif source_type == TaintType.STORAGE:
+                score = 0.85
+            # DOM: only high if from form inputs, otherwise medium
+            elif source_type == TaintType.DOM:
+                if is_real_user_input:
+                    score = 0.8
+                else:
+                    score = 0.5
+            # User input: high only if confirmed real input
+            elif source_type == TaintType.USER_INPUT:
+                if is_real_user_input:
+                    score = 0.85
+                else:
+                    score = 0.4
+            # Unknown: very low for minified, low otherwise
+            elif source_type == TaintType.UNKNOWN:
+                if self._is_minified and len(source_name) <= 2:
+                    score = 0.1  # Single-letter var in minified = very weak evidence
+                elif self._is_minified:
+                    score = 0.2
+                else:
+                    score = 0.3
+            else:
+                score = 0.3
 
-        # Penalty for single-letter source names in any context
-        if len(source_name) <= 1 and source_type not in (TaintType.URL, TaintType.POSTMESSAGE):
-            score *= 0.3
+            # ENHANCEMENT: Heavy penalty for non-real user input in minified files
+            if self._is_minified and not is_real_user_input:
+                score *= 0.3
+                
+            # Penalty for single-letter source names in any context
+            if len(source_name) <= 1 and source_type not in (TaintType.URL, TaintType.POSTMESSAGE):
+                score *= 0.2
 
         result = GateResult(
             gate_name="Gate 1: AST Pattern",
@@ -193,7 +281,9 @@ class DOMXSSDetector:
                 "source_line": flow.source.line,
                 "source_type": source_type.value,
                 "sink": flow.sink.name,
-                "sink_line": flow.sink.line
+                "sink_line": flow.sink.line,
+                "is_minified": self._is_minified,
+                **validation_evidence  # Include validation details
             }
         )
         finding.add_gate_result(result)
@@ -201,14 +291,33 @@ class DOMXSSDetector:
     
     def _gate2_context_check(self, finding: Finding, flow: TaintFlow) -> Finding:
         """
-        Gate 2: Context Check with scope proximity.
+        Gate 2: Context Check with enhanced sanitization and scope proximity.
         Checks sanitization, scope distance, webpack runtime, test files, dead code.
         """
         score = 1.0
         details = []
 
-        # Check for sanitization
-        if flow.is_sanitized:
+        # ENHANCEMENT: Enhanced sanitization check
+        enhanced_sanitization = self._check_enhanced_sanitization(flow)
+        
+        # Handle both old and new return structures for safety
+        is_sanitized = enhanced_sanitization.get('is_sanitized', enhanced_sanitization.get('has_sanitization', False))
+        
+        if is_sanitized:
+            is_valid = enhanced_sanitization.get('is_valid', False)
+            # Fallback for old structure: quality == 'strong'
+            if 'sanitization_quality' in enhanced_sanitization:
+                is_valid = enhanced_sanitization['sanitization_quality'] == 'strong'
+            
+            if is_valid:
+                score = 0.05  # Valid sanitization - very low score
+                sanitizer = enhanced_sanitization.get('sanitizer', 'detected')
+                details.append(f"Valid sanitization: {sanitizer}")
+            else:
+                score = 0.4  # Invalid/bypassable sanitization
+                reason = enhanced_sanitization.get('reason', enhanced_sanitization.get('bypass_potential', 'weak pattern'))
+                details.append(f"Weak sanitization: {reason}")
+        elif flow.is_sanitized:
             score = 0.1
             details.append(f"Sanitized by: {', '.join(flow.sanitizers_found)}")
         else:
@@ -681,3 +790,137 @@ class DOMXSSDetector:
     def get_exploitable_findings(self, findings: List[Finding]) -> List[Finding]:
         """Filter to only exploitable findings."""
         return [f for f in findings if f.is_reportable()]
+    
+    def _trace_user_input_path(self, flow: TaintFlow) -> Dict[str, Any]:
+        """
+        Enhanced user input path tracing.
+        Returns detailed path information for better POC validation.
+        """
+        path_evidence = {
+            "has_real_user_input": False,
+            "user_input_sources": [],
+            "sanitization_points": [],
+            "confidence_multiplier": 1.0
+        }
+        
+        # Check if any source is genuinely user-controlled
+        real_user_sources = {
+            'window.location.search', 'location.search', 'location.hash', 
+            'location.href', 'document.URL', 'document.documentURI',
+            'postMessage', 'onmessage', 'addEventListener("message"',
+            'URLSearchParams', 'new URLSearchParams',
+            'localStorage.getItem', 'sessionStorage.getItem'
+        }
+        
+        for source in flow.sources:
+            source_code = source.get('code', '')
+            
+            # Check for real user input mechanisms
+            for real_source in real_user_sources:
+                if real_source in source_code:
+                    path_evidence["has_real_user_input"] = True
+                    path_evidence["user_input_sources"].append(real_source)
+                    break
+            
+            # Generic function parameters are suspicious in minified code
+            if self._is_generic_parameter(source_code):
+                path_evidence["confidence_multiplier"] *= 0.7  # Reduce confidence
+        
+        # Look for sanitization efforts
+        if hasattr(flow, 'transformations') and flow.transformations:
+            for transform in flow.transformations:
+                transform_code = transform.get('code', '') if isinstance(transform, dict) else str(transform)
+                if self._detect_sanitization_attempt(transform_code):
+                    path_evidence["sanitization_points"].append(transform_code)
+        
+        return path_evidence
+    
+    def _check_enhanced_sanitization(self, flow: TaintFlow) -> Dict[str, Any]:
+        """
+        Enhanced sanitization quality checking.
+        Returns detailed sanitization analysis.
+        """
+        sanitization_analysis = {
+            "is_sanitized": False,
+            "is_valid": False,
+            "sanitizer": None,
+            "reason": None,
+            "confidence_adjustment": 0
+        }
+        
+        # 1. AST-based guard check (Query Engine)
+        if self._query_engine:
+            # Check if sink is guarded by sanitizer call
+            SAFE_SANITIZERS = {
+                'DOMPurify.sanitize', 'sanitizeHtml', 'validator.escape',
+                'encodeURIComponent', 'escape', 'textContent', 'innerText',
+                'xss', 'clean', 'stripTags'
+            }
+            if self._query_engine.is_guarded_by_call(flow.sink.node, SAFE_SANITIZERS):
+                 sanitization_analysis["is_sanitized"] = True
+                 sanitization_analysis["is_valid"] = True
+                 sanitization_analysis["sanitizer"] = "Guard Call (AST)"
+                 sanitization_analysis["confidence_adjustment"] = -20
+                 return sanitization_analysis
+
+        # 2. Taint flow transformation check
+        # Known effective sanitizers (from rules.yaml)
+        effective_sanitizers = {
+            'DOMPurify.sanitize', 'sanitizeHtml', 'validator.escape',
+            'encodeURIComponent', 'escape', 'textContent', 'innerText'
+        }
+        
+        # Weak sanitization patterns  
+        weak_sanitizers = {
+            'replace("<", "")', 'replace("script", "")', 
+            'replace(/[<>]/g, "")', 'replace("javascript:", "")'
+        }
+        
+        if hasattr(flow, 'transformations') and flow.transformations:
+            for transform in flow.transformations:
+                transform_code = transform.get('code', '') if isinstance(transform, dict) else str(transform)
+                
+                # Check for effective sanitization
+                for sanitizer in effective_sanitizers:
+                    if sanitizer in transform_code:
+                        sanitization_analysis["is_sanitized"] = True
+                        sanitization_analysis["is_valid"] = True
+                        sanitization_analysis["sanitizer"] = sanitizer
+                        sanitization_analysis["confidence_adjustment"] = -15
+                        return sanitization_analysis
+                
+                # Check for weak sanitization
+                for weak in weak_sanitizers:
+                    if weak in transform_code:
+                        sanitization_analysis["is_sanitized"] = True
+                        sanitization_analysis["is_valid"] = False
+                        sanitization_analysis["reason"] = f"Weak sanitizer: {weak}"
+                        sanitization_analysis["confidence_adjustment"] = -5
+        
+        return sanitization_analysis
+    
+    def _is_generic_parameter(self, code: str) -> bool:
+        """Check if code represents a generic minified parameter."""
+        import re
+        # Single letter parameters or very short variable names
+        generic_patterns = [
+            r'\b[a-z]\b',           # Single letter variables
+            r'\b[a-z]{1,2}\d*\b',   # 1-2 letters with optional digits
+        ]
+        
+        for pattern in generic_patterns:
+            if re.search(pattern, code):
+                return True
+        return False
+    
+    def _detect_sanitization_attempt(self, code: str) -> bool:
+        """Detect if code appears to be attempting sanitization."""
+        sanitization_keywords = [
+            'sanitiz', 'clean', 'escape', 'encode', 'filter', 
+            'strip', 'remove', 'replace', 'textContent', 'innerText'
+        ]
+        
+        for keyword in sanitization_keywords:
+            if keyword in code.lower():
+                return True
+        return False

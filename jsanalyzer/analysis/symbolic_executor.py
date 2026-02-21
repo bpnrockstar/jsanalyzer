@@ -384,6 +384,15 @@ class SymbolicExecutor:
         except Exception as e:
             logger.warning(f"Constraint tracking unavailable: {e}")
             self.constraint_extractor = None
+        
+        # Initialize constraint propagator for symbolic execution
+        try:
+            from jsanalyzer.analysis.constraint_tracker import ConstraintPropagator
+            self.constraint_propagator = ConstraintPropagator()
+            logger.debug("Constraint propagation enabled for deep symbolic execution")
+        except Exception as e:
+            logger.debug(f"Constraint propagation unavailable: {e}")
+            self.constraint_propagator = None
     
     def execute(self, ast: Any, source_code: str) -> ExecutionState:
         """
@@ -639,6 +648,29 @@ class SymbolicExecutor:
                 callee = node.child_by_field_name('function')
             if not callee:
                 callee = getattr(node, 'callee', None)
+        
+        # P2: Await expressions (async/await handling)
+        if node_type in ('AwaitExpression', 'await_expression'):
+            # Unwrap await to analyze the inner expression
+            argument = None
+            if hasattr(node, 'child_by_field_name'):
+                argument = node.child_by_field_name('argument')
+            if not argument:
+                argument = getattr(node, 'argument', None)
+            
+            if argument:
+                # Execute the awaited expression and propagate its taint
+                inner_value = self._execute_node(argument, state, source)
+                if inner_value:
+                    # await expr preserves taint from the promise
+                    return inner_value.derive("await")
+            
+            return AbstractValue(
+                value_type=AbstractValueType.UNKNOWN,
+                origin="await",
+                trust_level=TrustLevel.SEMI_TRUSTED,
+                source_line=getattr(node, 'line', 0)
+            )
             
             if callee:
                 callee_type = getattr(callee, 'type', None)

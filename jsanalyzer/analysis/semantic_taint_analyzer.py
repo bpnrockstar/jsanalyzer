@@ -572,8 +572,46 @@ class SemanticTaintAnalyzer:
         
     def _extract_variables_used_at(self, location: str) -> List[str]:
         """Extract variables used at a specific location"""
-        # Simplified - in real implementation, parse the specific location
-        return []
+        variables = []
+        
+        # Parse the location to find variable references
+        try:
+            # Split location into potential lines if it's a range
+            if ':' in location:
+                file_path, line_info = location.rsplit(':', 1)
+                if '-' in line_info:
+                    start_line, end_line = map(int, line_info.split('-'))
+                else:
+                    start_line = end_line = int(line_info)
+            else:
+                # Single line context
+                start_line = end_line = 1
+            
+            # Extract code at location
+            if hasattr(self, 'source_code') and self.source_code:
+                lines = self.source_code.split('\n')
+                # Extract relevant lines (1-indexed to 0-indexed)
+                relevant_code = '\n'.join(lines[max(0, start_line-1):min(len(lines), end_line)])
+                
+                # Use regex to find JavaScript identifiers
+                import re
+                # Match JavaScript identifiers (variable names)
+                identifier_pattern = r'\b([a-zA-Z_$][a-zA-Z0-9_$]*)\b'
+                identifiers = re.findall(identifier_pattern, relevant_code)
+                
+                # Filter out keywords and known non-variables
+                js_keywords = {'if', 'else', 'for', 'while', 'function', 'const', 'let', 'var', 
+                              'return', 'new', 'this', 'typeof', 'instanceof', 'in', 'of',
+                              'true', 'false', 'null', 'undefined'}
+                variables = [v for v in identifiers if v not in js_keywords]
+                
+                # Remove duplicates while preserving order
+                seen = set()
+                variables = [v for v in variables if not (v in seen or seen.add(v))]
+        except Exception as e:
+            logger.debug(f"Error extracting variables at location {location}: {e}")
+        
+        return variables
         
     def _is_fetch_url_tainted(self, node: ASTNode) -> bool:
         """Check if fetch URL comes from tainted source"""
@@ -651,8 +689,52 @@ class SemanticTaintAnalyzer:
         
     def _find_captured_variables(self, inner_func: ASTNode, outer_func: str) -> List[str]:
         """Find variables captured by closure"""
-        # Simplified - real implementation would analyze variable scopes
-        return []
+        captured = []
+        
+        try:
+            # Get the text of the inner function
+            inner_text = self._get_node_text(inner_func)
+            if not inner_text:
+                return []
+            
+            # Extract variables referenced in inner function
+            import re
+            identifier_pattern = r'\b([a-zA-Z_$][a-zA-Z0-9_$]*)\b'
+            inner_identifiers = set(re.findall(identifier_pattern, inner_text))
+            
+            # Extract variables declared inside the inner function
+            declared_inside = set()
+            for decl_pattern in [r'\bvar\s+([a-zA-Z_$][a-zA-Z0-9_$]*)',
+                                r'\blet\s+([a-zA-Z_$][a-zA-Z0-9_$]*)',
+                                r'\bconst\s+([a-zA-Z_$][a-zA-Z0-9_$]*)',
+                                r'\bfunction\s+([a-zA-Z_$][a-zA-Z0-9_$]*)',
+                                r'\(([a-zA-Z_$][a-zA-Z0-9_$,\s]*)\)\s*=>']:  # Arrow function params
+                matches = re.findall(decl_pattern, inner_text)
+                for match in matches:
+                    # Handle comma-separated params
+                    if ',' in match:
+                        declared_inside.update(p.strip() for p in match.split(','))
+                    else:
+                        declared_inside.add(match)
+            
+            # Variables used but not declared = captured from outer scope
+            js_keywords = {'if', 'else', 'for', 'while', 'function', 'const', 'let', 'var',
+                          'return', 'new', 'this', 'typeof', 'instanceof', 'in', 'of',
+                          'true', 'false', 'null', 'undefined', 'class', 'super', 'extends'}
+            
+            for identifier in inner_identifiers:
+                if (identifier not in declared_inside and 
+                    identifier not in js_keywords and
+                    identifier not in ['console', 'window', 'document', 'Array', 'Object', 'String']):
+                    captured.append(identifier)
+            
+            # Remove duplicates
+            captured = list(dict.fromkeys(captured))
+            
+        except Exception as e:
+            logger.debug(f"Error finding captured variables: {e}")
+        
+        return captured
         
     def _extract_use_state_info(self, node: ASTNode) -> Optional[Dict[str, str]]:
         """Extract state variable and setter from useState call"""

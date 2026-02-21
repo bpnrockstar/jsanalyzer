@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location, GateResult
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
 from jsanalyzer.analysis.symbolic_executor import ExecutionState
+from jsanalyzer.analysis.universal_sink_validator import UniversalSinkValidator
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +146,8 @@ _CLIENT_SIDE_INDICATORS = [
     'ReactDOM.render', 'Vue.component', 'angular.module',
     'getElementById', 'querySelector', 'addEventListener',
     '__webpack', '__vite', 'exports.default', 'module.exports',
+    'new Image', 'new Audio', 'new Video',  # Browser media APIs
+    '.onload', '.onerror', '.width', '.height',  # Image/media properties
 ]
 
 # Network functions that actually make requests (for URL construction validation)
@@ -172,6 +176,7 @@ class SSRFDetector:
         self._ast = None
         self._taint = None  # TaintValidator instance
         self._is_client_side = None  # Cache for client-side detection
+        self._query_engine: Optional[ASTQueryEngine] = None
 
     def detect(self, parsed_file: Any, symbolic_state: Optional[ExecutionState] = None, context=None) -> List[Finding]:
         """Detect SSRF vulnerabilities.
@@ -181,6 +186,10 @@ class SSRFDetector:
             symbolic_state: Optional symbolic execution state for enhanced detection
             context: Optional analyzability context
         """
+        findings: List[Finding] = []
+        file_path = str(parsed_file.path) if hasattr(parsed_file, 'path') else "unknown"
+        self.source_code = parsed_file.content if hasattr(parsed_file, 'content') else str(parsed_file)
+
         if hasattr(parsed_file, 'content'):
             self.source_code = parsed_file.content
             self._ast = getattr(parsed_file, 'ast', None)
@@ -206,11 +215,36 @@ class SSRFDetector:
         self._is_client_side = self._detect_client_side_context()
 
         # Initialize taint validator from pre-computed flows
+        # FIX: Ensure taint flows exist (fallback if upstream detector didn't run)
+        if not hasattr(parsed_file, '_taint_flows') or parsed_file._taint_flows is None:
+            try:
+                from jsanalyzer.analysis.inverse_taint_engine import InverseTaintEngine
+                logger.debug("Running InverseTaintEngine lazily for SSRFDetector")
+                engine = InverseTaintEngine()
+                parsed_file._taint_flows = engine.analyze(parsed_file, context=context)
+            except Exception as e:
+                logger.warning(f"Lazy taint analysis failed: {e}")
+                parsed_file._taint_flows = []
+
         try:
             TV = _get_taint_validator()
             self._taint = TV(parsed_file)
         except Exception:
             self._taint = None
+            
+        # Initialize universal sink validator
+        self._sink_validator = UniversalSinkValidator(parsed_file, context)
+
+        # Initialize AST Query Engine for AST-pure checks
+        ast_for_engine = self._ast if self._ast is not None else self.parser.parse(self.source_code, tolerant=True)
+        if ast_for_engine:
+            try:
+                self._query_engine = ASTQueryEngine(ast_for_engine, self.source_code, self.parser)
+            except Exception as e:
+                logger.debug(f"ASTQueryEngine init failed for SSRF: {e}")
+                self._query_engine = None
+        else:
+            self._query_engine = None
 
         # Extract internal endpoints from the code for PoC generation
         internal_endpoints = self._extract_internal_endpoints()
@@ -269,8 +303,8 @@ class SSRFDetector:
             if line_num in seen_lines or line_num == 0:
                 continue
 
-            # Check for validation nearby
-            if self._has_url_validation(line_num, lines):
+            # AST-pure: check if sink is guarded by a URL validation call
+            if self._has_url_validation_ast(node):
                 continue
 
             seen_lines.add(line_num)
@@ -279,15 +313,46 @@ class SSRFDetector:
             end = min(len(lines), line_num + 3)
             code = '\n'.join(lines[start:end])
 
-            url_source = self._identify_url_source(node.text or '', line_num)
-
-            # If taint engine ran and found NO flow to this line, lower confidence
-            taint_confirmed = False
-            if self._taint and self._taint.has_flows:
-                taint_confirmed = self._taint.has_user_input_flow(line_num, tolerance=3)
-                if not taint_confirmed and url_source == "unknown":
-                    # No taint flow AND no text evidence → skip
+            # UNIVERSAL VALIDATION: Check if URL is actually user-controlled
+            if self._sink_validator:
+                validation_result = self._sink_validator.is_sink_user_controlled(
+                    line_number=line_num,
+                    sink_name=callee_name,
+                    variable_names=[self._extract_url_param(node, callee_name)],
+                    code_context=code
+                )
+                
+                # Use universal validation result
+                if not validation_result.is_user_controlled:
+                    # No evidence of user-controlled URL - skip this finding
                     continue
+                    
+                url_source = validation_result.user_input_source or validation_result.evidence_details
+                validation_metadata = {
+                    'validation_method': 'universal_sink_validator',
+                    'evidence_type': validation_result.evidence_type,
+                    'evidence_details': validation_result.evidence_details,
+                    'user_input_source': validation_result.user_input_source,
+                    'sanitization_found': validation_result.sanitization_found,
+                    'validation_confidence': validation_result.confidence
+                }
+            else:
+                # Fallback to legacy validation
+                url_source = self._identify_url_source(node.text or '', line_num)
+                
+                # If taint engine ran and found NO flow to this line, lower confidence
+                taint_confirmed = False
+                if self._taint and self._taint.has_flows:
+                    taint_confirmed = self._taint.has_user_input_flow(line_num, tolerance=3)
+                    
+                    if not taint_confirmed and url_source == "unknown":
+                        # No taint flow AND no text evidence → skip
+                        continue
+                        
+                validation_metadata = {'validation_method': 'legacy_pattern_matching'}
+
+            # Store validation metadata for finding creation
+            candidate_metadata = validation_metadata if 'validation_metadata' in locals() else {'validation_method': 'legacy_pattern_matching'}
 
             candidates.append(SSRFCandidate(
                 pattern_type=pattern_type,
@@ -297,8 +362,11 @@ class SSRFDetector:
                 has_validation=False,
                 url_param=self._extract_url_param(node, callee_name),
                 fetch_function=callee_name,
-                validation_type=self._classify_validation(line_num, lines),
+                validation_type=self._classify_validation_ast(node),
             ))
+            
+            # Store metadata separately (since dataclass can't store it)
+            candidates[-1]._validation_metadata = candidate_metadata
 
         return candidates
 
@@ -332,9 +400,31 @@ class SSRFDetector:
                 return None
             return 'url_construction'
 
-        # new Image() → resource loading
+        # new Image() → resource loading (CLIENT-SIDE ONLY)
         if callee == 'Image' and node.type == 'NewExpression':
-            return 'resource_loading'
+            # Skip if this is client-side code (browser context)
+            if self._is_client_side:
+                return None
+            # new Image in server-side context could be canvas manipulation (rare)
+            # AST-pure: trace .src assignment's RHS to a user-input source
+            if self._query_engine:
+                # Look for .src assignment after this node within enclosing function
+                func = self._query_engine.get_enclosing_function(node)
+                scope = func if func else node
+                # Find assignments to *.src in this scope
+                for sub in self.parser.walk(scope):
+                    if self._query_engine._node_type(sub) == 'AssignmentExpression':
+                        left = self._query_engine._get_field(sub, 'left')
+                        if left:
+                            left_text = self._query_engine._get_text(left)
+                            if left_text and '.src' in left_text:
+                                # Trace the RHS to see if it's user-controlled
+                                rhs = self._query_engine._get_field(sub, 'right')
+                                if rhs:
+                                    source = self._query_engine._resolve_to_source(rhs)
+                                    if source:
+                                        return 'resource_loading'
+            return None
 
         # PDF-related libraries
         if 'wkhtmltopdf' in callee or 'html-pdf' in callee:
@@ -359,40 +449,72 @@ class SSRFDetector:
         return []
 
     # ------------------------------------------------------------------
-    # Context heuristics
+    # AST-pure context checks (replace text-proximity heuristics)
     # ------------------------------------------------------------------
 
-    def _has_url_validation(self, line_num: int, lines: List[str]) -> bool:
-        """Check if URL validation exists nearby (text heuristic)."""
-        start = max(0, line_num - 15)
-        end = min(len(lines), line_num + 5)
-        context = '\n'.join(lines[start:end]).lower()
-        return any(kw in context for kw in _VALIDATION_KEYWORDS)
-
-    def _classify_validation(self, line_num: int, lines: List[str]) -> str:
-        """Classify the type of URL validation present near the SSRF sink.
+    def _has_url_validation_ast(self, sink_node: ASTNode) -> bool:
+        """AST-pure URL validation check.
         
-        Returns: 'none', 'domain_check', 'scheme_check', 'ip_filter', or 'allowlist'
+        Replaces _has_url_validation() which joined ±15 lines and
+        searched for keywords like 'isvalidurl'.
+        
+        Now checks: is this sink inside an IfStatement whose condition
+        calls a URL validation function?
         """
-        start = max(0, line_num - 20)
-        end = min(len(lines), line_num + 5)
-        context = '\n'.join(lines[start:end]).lower()
+        if not self._query_engine:
+            return False
+        
+        URL_GUARD_NAMES = {
+            'isValidUrl', 'validateUrl', 'checkUrl', 'urlValidator',
+            'isAllowedDomain', 'checkDomain', 'isWhitelisted',
+            'isAllowlisted', 'verifyUrl', 'isInternalIp', 'isPrivateIp',
+            'startsWith',  # URL.startsWith('http') in if-condition
+        }
+        return self._query_engine.is_guarded_by_call(sink_node, URL_GUARD_NAMES)
 
-        # Check for allowlist patterns (strongest validation)
-        if any(kw in context for kw in ('whitelist', 'allowlist', 'alloweddomains', 'allowedhosts', 'allowed_urls')):
+    def _classify_validation_ast(self, sink_node: ASTNode) -> str:
+        """AST-pure validation classification.
+        
+        Replaces _classify_validation() which joined ±20 lines and
+        searched for keywords.
+        
+        Now inspects actual IfStatement guards from the AST.
+        """
+        if not self._query_engine:
+            return 'none'
+        
+        guard = self._query_engine.get_guard_info(sink_node)
+        if not guard:
+            return 'none'
+        
+        test_lower = guard.test_text.lower()
+        calls_lower = [c.lower() for c in guard.guard_calls]
+        idents_lower = [i.lower() for i in guard.guard_identifiers]
+        
+        # Check for allowlist patterns (strongest)
+        allowlist_terms = {'whitelist', 'allowlist', 'alloweddomains', 'allowedhosts', 'isallowed'}
+        if any(t in test_lower for t in allowlist_terms) or \
+           any(t in c for c in calls_lower for t in allowlist_terms):
             return 'allowlist'
-        # Check for domain validation
-        if any(kw in context for kw in ('validateurl', 'isvalidurl', 'urlvalidator', 'checkdomain', '.hostname')):
+        
+        # Domain validation
+        domain_terms = {'validateurl', 'isvalidurl', 'urlvalidator', 'checkdomain', 'hostname'}
+        if any(t in test_lower for t in domain_terms) or \
+           any(t in c for c in calls_lower for t in domain_terms):
             return 'domain_check'
-        # Check for scheme validation
-        if any(kw in context for kw in ('startswith("http', "startswith('http", 'protocol', '.protocol ===', '.protocol ==')):
+        
+        # Scheme validation
+        if 'startswith' in test_lower and 'http' in test_lower:
             return 'scheme_check'
-        # Check for IP filtering
-        if any(kw in context for kw in ('isinternal', 'isprivate', 'blockedip', 'private_ip', '127.0.0.1', '169.254')):
+        if '.protocol' in test_lower:
+            return 'scheme_check'
+        
+        # IP filtering
+        ip_terms = {'isinternal', 'isprivate', 'blockedip', 'private_ip', '127.0.0.1', '169.254'}
+        if any(t in test_lower for t in ip_terms):
             return 'ip_filter'
-        if any(kw in context for kw in _VALIDATION_KEYWORDS):
-            return 'generic_check'
-        return 'none'
+        
+        return 'generic_check'
 
     def _extract_url_param(self, node: ASTNode, callee_name: str) -> str:
         """Extract the actual URL parameter name from the call arguments.
@@ -426,7 +548,7 @@ class SSRFDetector:
         if first_arg.type in ('TemplateLiteral', 'template_string'):
             # Look for embedded expressions
             import re
-            vars_in_template = re.findall(r'\$\{([^}]+)\}', arg_text)
+            vars_in_template = re.findall(r'\\$\{([^}]+)\}', arg_text)
             if vars_in_template:
                 # Return the first variable (likely the URL part)
                 return vars_in_template[0].split('.')[-1]
@@ -448,7 +570,7 @@ class SSRFDetector:
             return arg_text[:40] if len(arg_text) > 40 else arg_text
 
         # Fallback: return cleaned arg text
-        clean = arg_text.strip('\'"\'\n ')
+        clean = arg_text.strip('\'"\n ')
         return clean[:30] if len(clean) > 30 else clean if clean else 'unknown'
 
     def _identify_url_source(self, match_text: str, line_num: int = 0) -> str:
@@ -495,62 +617,63 @@ class SSRFDetector:
         return endpoints[:5]
 
     def _detect_client_side_context(self) -> bool:
-        """Detect if this is client-side browser/React code (not server-side).
+        """AST-pure client-side detection.
         
-        Returns True if this appears to be client-side code where SSRF is not possible.
+        Replaces text-based line-length heuristics with proper AST analysis.
+        Uses ASTQueryEngine.is_server_side_context() for per-function checks,
+        and falls back to file-level import analysis.
         """
         if not self.source_code:
             return False
         
-        # Check for multiple client-side indicators
+        # If we have the query engine, check for server-side imports
+        if self._query_engine:
+            # If the file imports server modules, it's server-side
+            if self._query_engine._file_has_server_imports():
+                return False  # Server-side → NOT client-side
+        
+        # Check for multiple client-side indicators (structural, not line-length)
         client_indicators_found = 0
         for indicator in _CLIENT_SIDE_INDICATORS:
             if indicator in self.source_code:
                 client_indicators_found += 1
-                if client_indicators_found >= 2:  # Need at least 2 indicators
-                    logger.debug(f"Client-side context detected, skipping SSRF detection")
+                if client_indicators_found >= 2:
+                    logger.debug("Client-side context detected, skipping SSRF detection")
                     return True
-        
-        # Check for bundled/minified frontend code patterns
-        lines = self.source_code.split('\n')
-        if len(lines) > 0:
-            first_lines = '\n'.join(lines[:10]).lower()
-            if 'webpack' in first_lines or 'vite' in first_lines or 'parcel' in first_lines:
-                return True
-            # Very long single lines = minified frontend bundle
-            if any(len(line) > 5000 for line in lines[:5]):
-                return True
         
         return False
     
     def _is_url_used_for_network_request(self, url_node: ASTNode) -> bool:
-        """Check if a URL construction is followed by actual network usage.
+        """AST-pure: check if new URL(x) result is used in a network call.
         
-        For 'new URL(x)', checks if the result is passed to fetch/axios/etc.
-        Returns False for isolated URL parsing (e.g., validation, parsing only).
+        Replaced text search ±10 lines with AST scope query.
+        Finds calls to fetch/axios/etc within the enclosing function.
         """
-        # Get the variable name if URL is assigned
-        # Example: const myUrl = new URL(input)
-        parent = url_node.parent
-        if not parent:
-            # No parent context - assume it might be used
-            return True
-        
-        # Check surrounding code (next 10 lines) for network functions
-        line_num = url_node.line
-        lines = self.source_code.split('\n')
-        start = max(0, line_num - 1)
-        end = min(len(lines), line_num + 10)
-        context = '\n'.join(lines[start:end]).lower()
-        
-        # Look for network functions using the URL
-        for net_fn in _NETWORK_FUNCTIONS:
-            if net_fn.lower() in context:
+        if self._query_engine:
+            # Find the enclosing function/scope
+            func = self._query_engine.get_enclosing_function(url_node)
+            scope = func if func else url_node
+            
+            NETWORK_CALLEES = {
+                'fetch', 'axios', 'axios.get', 'axios.post', 'axios.put',
+                'axios.delete', 'axios.patch', 'axios.request',
+                'http.request', 'https.request', 'http.get', 'https.get',
+                'request', 'got', 'got.get', 'got.post',
+                'page.goto', 'page.navigate',
+            }
+            calls = self._query_engine.find_calls_in_scope(scope, NETWORK_CALLEES)
+            if calls:
                 return True
+            
+            # Also check if URL is passed as argument to another function
+            if self._query_engine.is_return_value_used(url_node):
+                return True
+            
+            return False
         
-        # If URL is just constructed but not used for requests, skip it
-        logger.debug(f"URL construction at line {line_num} not followed by network usage")
-        return False
+        # Fallback: no query engine available
+        parent = url_node.parent
+        return parent is not None and parent.type != 'ExpressionStatement'
 
     # ------------------------------------------------------------------
     # Finding creation + gates (unchanged logic)
@@ -570,14 +693,14 @@ class SSRFDetector:
         title = f"SSRF: {candidate.pattern_type.replace('_', ' ').title()}"
 
         description = (
-            f"{config.get('description', 'Potential SSRF')}\n\n"
-            f"**URL Source:** `{candidate.url_source}`\n\n"
-            "**Internal Targets to Test:**\n"
-            "- `http://localhost/admin`\n"
-            "- `http://127.0.0.1:8080`\n"
-            "- `http://169.254.169.254/latest/meta-data/` (AWS)\n"
-            "- `http://metadata.google.internal/` (GCP)\n\n"
-            f"**Code:**\n`javascript\n{candidate.code}\n`"
+            f"{config.get('description', 'Potential SSRF')}\\n\\n"
+            f"**URL Source:** `{candidate.url_source}`\\n\\n"
+            "**Internal Targets to Test:**\\n"
+            "- `http://localhost/admin`\\n"
+            "- `http://127.0.0.1:8080`\\n"
+            "- `http://169.254.169.254/latest/meta-data/` (AWS)\\n"
+            "- `http://metadata.google.internal/` (GCP)\\n\\n"
+            f"**Code:**\\n`javascript\\n{candidate.code}\\n`"
         )
 
         finding = Finding(
@@ -601,6 +724,7 @@ class SSRFDetector:
                 "validation_type": candidate.validation_type,
                 "internal_endpoints": internal_endpoints or [],
                 "bounty_tip": self._get_bounty_tip(candidate.pattern_type),
+                **getattr(candidate, '_validation_metadata', {})  # Include validation details
             },
         )
 
@@ -620,7 +744,7 @@ class SSRFDetector:
     def _apply_gates(self, finding: Finding, candidate: SSRFCandidate) -> Finding:
         """Apply three-gate validation."""
         finding.add_gate_result(GateResult(
-            gate_name="Gate 1: Pattern Detection",
+            gate_name="Gate 1: AST Pattern Detection",
             passed=True,
             score=0.85,
             details=f"SSRF pattern matched: {candidate.pattern_type}",
@@ -628,7 +752,7 @@ class SSRFDetector:
         ))
 
         finding.add_gate_result(GateResult(
-            gate_name="Gate 2: Input Source",
+            gate_name="Gate 2: Context Validation (Input Source)",
             passed=True,
             score=0.85,
             details=f"User input source: {candidate.url_source}",
@@ -693,9 +817,8 @@ class SSRFDetector:
                     exploit_score=0.85,
                     metadata={
                         'variable': var_name,
-                        'source': abstract_value.origin,
-                        'detection_method': 'symbolic_execution',
-                        'transformations': abstract_value.transformations
+                        'origin': abstract_value.origin,
+                        'taint_path': abstract_value.taint_path
                     }
                 ))
         

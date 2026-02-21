@@ -25,6 +25,8 @@ from typing import List, Dict, Any, Set, Optional, Tuple
 from dataclasses import dataclass
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
+from jsanalyzer.core.detector_timeout import timeout
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,7 @@ class BusinessLogicFuzzer:
     
     def __init__(self):
         self.parser = ASTParser()
+        self._query_engine: Optional[ASTQueryEngine] = None
         self.source_code = ""
     
     def _is_heavily_minified_or_too_large(self, source: str) -> bool:
@@ -98,15 +101,97 @@ class BusinessLogicFuzzer:
             if avg_len > 500:
                 return True
         
-        # Check single-char identifier ratio (minified uses a,b,c,d,e...)
-        all_idents = re.findall(r'\b[a-zA-Z_$][a-zA-Z0-9_$]*\b', sample)
-        if all_idents and len(all_idents) > 50:
-            single_char = sum(1 for i in all_idents if len(i) == 1)
-            if single_char / len(all_idents) > 0.4:
+        return False
+
+    def _is_exported_or_public(self, node: ASTNode) -> bool:
+        """Check if a function/variable is exported or public."""
+        # 1. Check for 'export' keyword usage (ESM)
+        if hasattr(node, 'type'):
+            if node.type in ('ExportNamedDeclaration', 'export_statement', 'ExportDefaultDeclaration'):
                 return True
+            
+            # Check parent for export
+            parent = getattr(node, 'parent', None)
+            if parent and parent.type in ('ExportNamedDeclaration', 'export_statement', 'ExportDefaultDeclaration'):
+                return True
+
+        # 2. Check for module.exports or exports.foo assignment (CommonJS)
+        # 3. Check for window.foo assignment (Global)
+        # This requires checking the context of the node, which is hard without parent pointers
+        # But we can check if the node ITSELF is part of such assignment
         
         return False
         
+    def _is_framework_handler(self, node: ASTNode) -> bool:
+        """Check if function looks like Express/Next.js/HTTP handler."""
+        # Heuristic: Function with (req, res, next) arguments
+        if node.type in ('FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression', 
+                        'function_declaration', 'function_expression', 'arrow_function'):
+             
+             # Get params
+             params = []
+             if hasattr(node.node, 'params'): # Esprima
+                 params = node.node.params
+             elif hasattr(node.node, 'parameters'): # Tree-sitter
+                 params = node.node.parameters
+                 
+             param_names = []
+             for p in params:
+                 p_name = self.parser.get_identifier_name(p)
+                 if p_name: 
+                     param_names.append(p_name)
+                     
+             if len(param_names) >= 2:
+                 if 'req' in param_names[0] and 'res' in param_names[1]:
+                     return True
+                 if 'request' in param_names[0] and 'response' in param_names[1]:
+                     return True
+                 if 'ctx' in param_names[0] or 'context' in param_names[0]: # Koa/GraphQL
+                     return True
+        
+        return False
+        
+    def _get_analyzable_scopes(self, ast: ASTNode) -> List[ASTNode]:
+        """
+        Get the list of AST scopes to analyze.
+        
+        Optimization:
+        - If we find exports or framework handlers, ONLY analyze those.
+        - If we find nothing specific (legacy script), analyze the whole AST.
+        """
+        target_scopes = []
+        
+        # Walk the AST once to find targets
+        # We only look at top-level or near-top-level functions to avoid deep traversal
+        # But parser.walk does deep traversal. We might want a shallow walk?
+        # For now, standard walk is fine as finding targets is fast.
+        
+        for node in self.parser.walk(ast):
+            # Check for exports
+            if self._is_exported_or_public(node):
+                target_scopes.append(node)
+                continue
+                
+            # Check for framework handlers
+            if self._is_framework_handler(node):
+                target_scopes.append(node)
+                continue
+                
+        # If we found targets, return them
+        if target_scopes:
+            logger.info(f"BusinessLogicFuzzer: Targeted analysis on {len(target_scopes)} scopes (skipping internals)")
+            return target_scopes
+            
+        # Fallback: Analyze everything
+        logger.debug("BusinessLogicFuzzer: No targets found, analyzing full AST")
+        return [ast]
+
+    def _walk_scopes(self, scopes: List[ASTNode]):
+        """Yield nodes from specific scopes only."""
+        for scope in scopes:
+            yield from self.parser.walk(scope)
+
+    @timeout(60)
     def detect(self, parsed_file: Any, context: Any = None) -> List[Finding]:
         """Pipeline-compatible entry point (delegates to analyze)."""
         return self.analyze(parsed_file, context)
@@ -123,18 +208,25 @@ class BusinessLogicFuzzer:
         else:
             self.source_code = str(parsed_file)
             file_path = "unknown"
+
+        # OPTIMIZATION: Cache lines once to avoid repeated splitting in _get_code_snippet
+        self._source_lines = self.source_code.split('\n')
         
         # Early bailout for minified/large files (performance optimization)
         # Use AnalyzabilityContext if available, otherwise fallback to heuristic
         should_skip = False
+
+        # Check context first
         if context and hasattr(context, 'should_skip_aggressive_detectors'):
-            should_skip = context.should_skip_aggressive_detectors
-            if should_skip:
+            if context.should_skip_aggressive_detectors:
+                should_skip = True
                 logger.debug(
                     f"BusinessLogicFuzzer: Skipping {file_path} - "
                     f"minified file (score: {getattr(context, 'minification_score', 0):.2f})"
                 )
-        elif self._is_heavily_minified_or_too_large(self.source_code):
+        
+        # Also check size heuristic if not already skipped
+        if not should_skip and self._is_heavily_minified_or_too_large(self.source_code):
             should_skip = True
             logger.debug(
                 f"BusinessLogicFuzzer: Skipping {file_path} "
@@ -145,37 +237,48 @@ class BusinessLogicFuzzer:
         if should_skip:
             return findings
             
+        # Initialize AST if not provided in parsed_file
         ast = parsed_file.ast if hasattr(parsed_file, 'ast') else self.parser.parse(self.source_code)
+        
         if not ast:
             return findings
+
+        # Initialize AST Query Engine if possible
+        try:
+            self._query_engine = ASTQueryEngine(ast, self.source_code, self.parser)
+        except Exception:
+            self._query_engine = None
         
+        # OPTIMIZATION: Get analyzable scopes (exports only)
+        analyzable_scopes = self._get_analyzable_scopes(ast)
+
         # Step 1: Identify critical variables
-        critical_vars = self._identify_critical_variables(ast)
+        critical_vars = self._identify_critical_variables(analyzable_scopes)
         
         if not critical_vars:
             return findings  # No business logic variables found
         
         # Step 2: Detect Race Conditions (Check-Gap-Act)
-        findings.extend(self._detect_race_conditions(ast, critical_vars, file_path))
+        findings.extend(self._detect_race_conditions(analyzable_scopes, critical_vars, file_path))
         
         # Step 3: Detect Price Manipulation
-        findings.extend(self._detect_price_manipulation(ast, critical_vars, file_path))
+        findings.extend(self._detect_price_manipulation(analyzable_scopes, critical_vars, file_path))
         
         # Step 4: Detect Privilege Escalation
-        findings.extend(self._detect_privilege_escalation(ast, critical_vars, file_path))
+        findings.extend(self._detect_privilege_escalation(analyzable_scopes, critical_vars, file_path))
         
         # Step 5: Detect Workflow Bypass
-        findings.extend(self._detect_workflow_bypass(ast, critical_vars, file_path))
+        findings.extend(self._detect_workflow_bypass(analyzable_scopes, critical_vars, file_path))
         
         return findings
     
-    def _identify_critical_variables(self, ast: ASTNode) -> Dict[str, CriticalVariable]:
+    def _identify_critical_variables(self, scopes: List[ASTNode]) -> Dict[str, CriticalVariable]:
         """
-        Scan AST to find variables with business-critical names.
+        Scan AST scopes to find variables with business-critical names.
         """
         critical_vars: Dict[str, CriticalVariable] = {}
         
-        for node in self.parser.walk(ast):
+        for node in self._walk_scopes(scopes):
             # Look for variable declarations and identifiers
             if node.type in ('VariableDeclarator', 'variable_declarator'):
                 var_name = self._get_variable_name(node)
@@ -450,10 +553,15 @@ class BusinessLogicFuzzer:
         Check if there's validation logic near this assignment.
         Heuristic: Look for comparisons or Math.max/min within 5 lines.
         """
+        # OPTIMIZATION: Use cached source lines
+        if not hasattr(self, '_source_lines'):
+            self._source_lines = self.source_code.split('\n')
+            
         start_line = max(1, node.line - 5)
         end_line = node.line + 5
         
-        lines = self.source_code.split('\n')[start_line-1:end_line]
+        # Slicing list is much faster than split()
+        lines = self._source_lines[start_line-1:end_line]
         code_context = '\n'.join(lines)
         
         validation_patterns = [
@@ -481,10 +589,13 @@ class BusinessLogicFuzzer:
     
     def _get_code_snippet(self, line: int, context: int = 2) -> str:
         """Get code snippet around a line."""
-        lines = self.source_code.split('\n')
+        # OPTIMIZATION: Use cached source lines
+        if not hasattr(self, '_source_lines'):
+            self._source_lines = self.source_code.split('\n')
+            
         start = max(0, line - context - 1)
-        end = min(len(lines), line + context)
-        return '\n'.join(lines[start:end])
+        end = min(len(self._source_lines), line + context)
+        return '\n'.join(self._source_lines[start:end])
     
     def _create_race_finding(
         self, 

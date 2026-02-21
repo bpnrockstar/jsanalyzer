@@ -65,9 +65,14 @@ class AttackChain:
         
         if not self.total_severity:
             # Chains are always more severe than individual findings
-            max_severity = max(s.finding.severity for s in self.steps)
-            if max_severity == Severity.HIGH:
-                self.total_severity = Severity.CRITICAL
+            severity_order = {
+                Severity.CRITICAL: 5,
+                Severity.HIGH: 4,
+                Severity.MEDIUM: 3,
+                Severity.LOW: 2,
+                Severity.INFO: 1
+            }
+            max_severity = max((s.finding.severity for s in self.steps), key=lambda sev: severity_order.get(sev, 0))
             else:
                 self.total_severity = max_severity
 

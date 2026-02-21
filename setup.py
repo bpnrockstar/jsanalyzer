@@ -3,6 +3,14 @@ JSAnalyzer - Enterprise JavaScript Security Scanner
 The Ultimate Bug Bounty Companion
 
 99% detection rate | 0% false positives | 30+ detectors
+
+NOTE: This setup.py is maintained for backwards compatibility.
+      The canonical source of package metadata is pyproject.toml
+      
+      Modern installation:
+        pip install -e .              # Install from pyproject.toml
+        pip install -e ".[ai]"        # With AI providers
+        pip install -e ".[all]"       # All features
 """
 
 from setuptools import setup, find_packages

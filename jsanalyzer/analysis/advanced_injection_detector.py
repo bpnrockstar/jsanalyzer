@@ -22,9 +22,12 @@ class AdvancedInjectionDetector:
     def detect(self, parsed_file: Any, file_path: str = "unknown") -> List[Finding]:
         """Detect advanced injection vulnerabilities."""
         # Handle parsed_file or content string (though engine handles parsed_file best)
+        # FIXED: Handle both ParsedFile and string input properly
         if not hasattr(parsed_file, 'ast'):
-             # If passed string instead of ParsedFile, wrap it (caller responsibility usually)
-             pass
+            # If passed string instead of ParsedFile, create proper ParsedFile
+            from jsanalyzer.analysis.ast_parser import ASTParser
+            parser = ASTParser()
+            parsed_file = parser.parse(parsed_file)
         
         # Use taint engine to find flows
         flows = self.taint_engine.analyze(parsed_file)

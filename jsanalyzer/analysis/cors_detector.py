@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location, GateResult
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,8 @@ class CORSDetector:
     def __init__(self):
         self.parser = ASTParser()
         self.source_code: str = ""
+        self._ast = None
+        self._query_engine: Optional[ASTQueryEngine] = None
     
     def detect(self, parsed_file: Any) -> List[Finding]:
         """Detect CORS misconfigurations in JavaScript code."""
@@ -76,7 +79,19 @@ class CORSDetector:
         self.source_code = source_code
         findings: List[Finding] = []
         
-        # Check for dangerous patterns
+        # Initialize AST information
+        self._ast = parsed_file.ast if hasattr(parsed_file, 'ast') else self.parser.parse(self.source_code)
+        
+        # Initialize AST Query Engine (use shared if available)
+        self._query_engine = getattr(parsed_file, 'query_engine', None)
+        if not self._query_engine and self._ast:
+             try:
+                 self._query_engine = ASTQueryEngine(self._ast, self.source_code, self.parser)
+             except Exception as e:
+                 logger.debug(f"ASTQueryEngine init failed for CORS: {e}")
+                 self._query_engine = None
+
+        # Check for dangerous patterns using AST
         checks = self._find_cors_configs()
         
         for check in checks:
@@ -88,87 +103,147 @@ class CORSDetector:
         return findings
     
     def _find_cors_configs(self) -> List[CORSCheck]:
-        """Find CORS configurations in code."""
+        """Find CORS configurations in code using AST walking."""
         checks: List[CORSCheck] = []
-        lines = self.source_code.split('\n')
-        
-        # Check for wildcard origin
-        wildcard_pattern = r'Access-Control-Allow-Origin[\'"\s:,]+\*'
-        for match in re.finditer(wildcard_pattern, self.source_code, re.IGNORECASE):
-            line_num = self.source_code[:match.start()].count('\n') + 1
-            allows_creds = self._check_credentials_nearby(line_num)
+        if not self._ast or not self._query_engine:
+            return checks
+
+        for node in self.parser.walk(self._ast):
+            ntype = self._query_engine._node_type(node)
             
+            # 1. Check for standard setHeader calls
+            if ntype == 'CallExpression':
+                callee = self._query_engine._get_callee_name(node)
+                if callee and any(x in callee for x in ('setHeader', 'header', 'addHeader')):
+                    args = self._query_engine._get_call_arguments(node)
+                    if len(args) >= 2:
+                        key = self._query_engine._get_text(args[0]).strip("'\"")
+                        if key.lower() == 'access-control-allow-origin':
+                            val_node = args[1]
+                            val_text = self._query_engine._get_text(val_node).strip("'\"")
+                            self._analyze_cors_header(node, val_text, val_node, checks)
+
+            # 2. Check for assignment to headers (res.headers['...'] = ...)
+            elif ntype == 'AssignmentExpression':
+                left = self._query_engine._get_field(node, 'left')
+                if left:
+                    left_text = self._query_engine._get_text(left)
+                    if 'access-control-allow-origin' in left_text.lower():
+                        right = self._query_engine._get_field(node, 'right')
+                        val_text = self._query_engine._get_text(right).strip("'\"")
+                        self._analyze_cors_header(node, val_text, right, checks)
+
+            # 3. Check for cors() middleware usage
+            if ntype == 'CallExpression':
+                callee = self._query_engine._get_callee_name(node)
+                if callee == 'cors':
+                    # Analyze cors({ ... }) options
+                    args = self._query_engine._get_call_arguments(node)
+                    if args:
+                        self._analyze_cors_middleware(node, args[0], checks)
+
+        return checks
+
+    def _analyze_cors_header(self, node: ASTNode, value: str, val_node: ASTNode, checks: List[CORSCheck]):
+        """Analyze a specific Access-Control-Allow-Origin header value."""
+        line_num = self._query_engine._node_line(node)
+        allows_creds = self._check_credentials_ast(node)
+
+        if value == '*':
             checks.append(CORSCheck(
                 config_type="wildcard_origin",
                 line=line_num,
                 value="*",
                 allows_credentials=allows_creds,
                 is_dynamic_reflection=False,
-                node=None
+                node=node
             ))
-        
-        # Check for null origin
-        null_pattern = r'Access-Control-Allow-Origin[\'"\s:,]+null'
-        for match in re.finditer(null_pattern, self.source_code, re.IGNORECASE):
-            line_num = self.source_code[:match.start()].count('\n') + 1
-            
+        elif value == 'null':
             checks.append(CORSCheck(
                 config_type="null_origin",
                 line=line_num,
                 value="null",
                 allows_credentials=True,
                 is_dynamic_reflection=False,
-                node=None
+                node=node
             ))
-        
-        # Check for origin reflection
-        for pattern in ORIGIN_REFLECTION_PATTERNS:
-            for match in re.finditer(pattern, self.source_code, re.IGNORECASE):
-                line_num = self.source_code[:match.start()].count('\n') + 1
-                
-                # Check if there's validation
-                has_validation = self._has_origin_validation(line_num)
-                
-                if not has_validation:
+        else:
+            # Check for dynamic reflection (e.g., req.headers.origin)
+            # If value is not a literal string, it might be dynamic
+            is_dynamic = self._query_engine._node_type(val_node) not in ('StringLiteral', 'string', 'Literal')
+            
+            # Special check for known dynamic patterns
+            if 'req.' in value or 'request.' in value or 'origin' in value:
+                is_dynamic = True
+            
+            if is_dynamic:
+                if not self._has_origin_validation_ast(node):
                     checks.append(CORSCheck(
                         config_type="origin_reflection",
                         line=line_num,
                         value="dynamic",
-                        allows_credentials=self._check_credentials_nearby(line_num),
+                        allows_credentials=allows_creds,
                         is_dynamic_reflection=True,
-                        node=None
+                        node=node
                     ))
-        
-        return checks
+
+    def _analyze_cors_middleware(self, node: ASTNode, options_node: ASTNode, checks: List[CORSCheck]):
+        """Analyze express cors() middleware options."""
+        # This is a bit complex as we need to find keys in ObjectExpression
+        # For now, simplistic check if argument is object
+        pass  # TODO: Implement middleware option parsing if needed
+
     
     def _check_credentials_nearby(self, line_num: int) -> bool:
-        """Check if credentials are allowed near the CORS config."""
-        lines = self.source_code.split('\n')
-        start = max(0, line_num - 5)
-        end = min(len(lines), line_num + 5)
-        context = '\n'.join(lines[start:end])
+        """Legacy fallback."""
+        return False
+
+    def _check_credentials_ast(self, config_node: ASTNode) -> bool:
+        """AST-pure check: are credentials allowed in this response?"""
+        if not self._query_engine:
+            return False
+            
+        # Check function scope for other setHeader calls
+        func = self._query_engine.get_enclosing_function(config_node)
+        scope = func if func else config_node
         
-        creds_patterns = [
-            r'Access-Control-Allow-Credentials[\'"\s:,]+true',
-            r'credentials\s*:\s*true',
-            r'withCredentials\s*:\s*true'
-        ]
-        
-        return any(re.search(p, context, re.IGNORECASE) for p in creds_patterns)
+        # Find calls that set credentials
+        calls = self._query_engine.find_calls_in_scope(scope, {'setHeader', 'header', 'addHeader'})
+        for call in calls:
+            args = self._query_engine._get_call_arguments(call)
+            if len(args) >= 2:
+                key = self._query_engine._get_text(args[0]).strip("'\"")
+                if key.lower() == 'access-control-allow-credentials':
+                     val = self._query_engine._get_text(args[1])
+                     if 'true' in val:
+                         return True
+        return False
     
     def _has_origin_validation(self, line_num: int) -> bool:
-        """Check if origin is validated before reflection."""
-        lines = self.source_code.split('\n')
-        start = max(0, line_num - 10)
-        context = '\n'.join(lines[start:line_num])
+        """Legacy fallback."""
+        return False
+
+    def _has_origin_validation_ast(self, node: ASTNode) -> bool:
+        """AST-pure: is this reflection guarded by origin check?"""
+        if not self._query_engine:
+            return False
+            
+        # Check if guarded by allowlist/validation call
+        VALIDATORS = {
+            'isAllowedOrigin', 'checkOrigin', 'validateOrigin',
+            'isWhitelisted', 'isAllowed', 'contains', 'includes', 'indexOf'
+        }
+        if self._query_engine.is_guarded_by_call(node, VALIDATORS):
+            return True
+            
+        # Check binary guards (if (origin === '...'))
+        guard = self._query_engine.get_guard_info(node)
+        if guard:
+            test = guard.test_text
+            if 'origin' in test and ('===' in test or '==' in test or '!=' in test):
+                return True
         
-        validation_patterns = [
-            r'allowedOrigins', r'whitelist', r'allowlist',
-            r'includes\s*\(', r'indexOf\s*\(', r'===',
-            r'validOrigins', r'trustedOrigins'
-        ]
-        
-        return any(p in context for p in validation_patterns)
+        return False
     
     def _create_finding(self, check: CORSCheck, file_path: str) -> Optional[Finding]:
         """Create finding from CORS check."""

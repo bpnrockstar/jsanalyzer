@@ -525,9 +525,6 @@ class InverseTaintEngine:
 
         # 1. Check if it's an entry-point parameter (confirmed user input path)
         if var_name in self.entry_point_params:
-            # For minified code, single-letter params from non-entry-points are NOT user input
-            if self._is_minified and len(var_name) <= 2 and var_name not in self.entry_point_params:
-                return None
             logger.debug(f"Found taint source: entry-point parameter '{var_name}'")
             return TaintSource(var_name, TaintType.USER_INPUT, ASTNode(None, None), 0, "Function parameter (user input)")
 

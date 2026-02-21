@@ -535,7 +535,8 @@ ZERO FALSE POSITIVES MANDATE: Mark is_exploitable=true ONLY if you can provide a
         anthropic_api_key: Optional[str] = None,
         rpm: int = 15,
         cache_file: Optional[Path] = None,
-        min_confidence_threshold: float = 0.7
+        min_confidence_threshold: float = 0.7,
+        ai_mode: str = "strict"
     ):
         """
         Initialize the ValidationManager.
@@ -548,10 +549,12 @@ ZERO FALSE POSITIVES MANDATE: Mark is_exploitable=true ONLY if you can provide a
             rpm: Rate limit in requests per minute
             cache_file: Path to cache file
             min_confidence_threshold: Minimum confidence from AST engine to validate
+            ai_mode: "strict" to drop findings AI cannot confirm, "advisory" to tag all findings with AI scores but never drop them.
         """
         self.rate_limiter = RateLimiter(rpm)
         self.cache = ValidationCache(cache_file)
         self.min_confidence = min_confidence_threshold
+        self.ai_mode = ai_mode  # "strict" = drop unconfirmed, "advisory" = tag only
         
         # Initialize providers in priority order:
         # 1. Groq (fastest, free) → 2. Gemini (good, free) → 3. Anthropic (best for code) → 4. OpenAI (best overall)
@@ -589,21 +592,49 @@ ZERO FALSE POSITIVES MANDATE: Mark is_exploitable=true ONLY if you can provide a
         """
         Validate a list of findings using AI.
         
-        Only validates findings with confidence >= min_confidence.
-        Discards findings that AI cannot prove exploitable.
+        Phase 6 Enhancement: Smart prioritization — validates highest-bounty
+        findings first to maximize API call efficiency.
+        
+        Supports two modes:
+          - "strict":   Only return AI-confirmed exploitable findings (original behavior)
+          - "advisory": Tag ALL findings with AI scores but never drop them
         
         Args:
             findings: List of findings from AST engine
         
         Returns:
-            List of validated, exploitable findings
+            List of validated findings (strict: only exploitable; advisory: all tagged)
         """
         validated_findings: List[Finding] = []
+        advisory_mode = (self.ai_mode == "advisory")
         
-        for finding in findings:
-            # Skip low confidence findings
-            if finding.confidence < self.min_confidence * 100:
-                logger.debug(f"Skipping low confidence finding: {finding.confidence}%")
+        # Phase 6: Smart prioritization — sort by bounty value
+        try:
+            from jsanalyzer.validation.vuln_specific_prompts import get_bounty_priority
+            prioritized = sorted(
+                findings,
+                key=lambda f: get_bounty_priority(
+                    f.vulnerability_type.value if hasattr(f.vulnerability_type, 'value') else str(f.vulnerability_type)
+                ),
+                reverse=True  # Highest bounty first
+            )
+        except ImportError:
+            prioritized = findings
+        
+        # In advisory mode, use a lower confidence threshold to send more to AI
+        min_conf = self.min_confidence * 0.5 if advisory_mode else self.min_confidence
+        
+        for finding in prioritized:
+            # Skip very low confidence findings
+            if finding.confidence < min_conf * 100:
+                if advisory_mode:
+                    # Even below threshold in advisory — keep with a tag
+                    finding.metadata["ai_advisory"] = "skipped_low_confidence"
+                    finding.metadata["ai_confidence"] = 0.0
+                    finding.metadata["ai_exploitable"] = False
+                    validated_findings.append(finding)
+                else:
+                    logger.debug(f"Skipping low confidence finding: {finding.confidence}%")
                 continue
             
             result = await self.validate_finding(finding)
@@ -613,10 +644,25 @@ ZERO FALSE POSITIVES MANDATE: Mark is_exploitable=true ONLY if you can provide a
                 finding.ai_score = result.confidence
                 finding.poc = result.payload
                 finding.metadata["ai_validation"] = result.to_dict()
+                finding.metadata["ai_advisory"] = "confirmed"
+                finding.metadata["ai_confidence"] = result.confidence
+                finding.metadata["ai_exploitable"] = True
+                
+                # Phase 6: Confidence blending — adjust finding score
+                finding = self._blend_confidence(finding, result)
+                
                 validated_findings.append(finding)
                 self.stats["exploitable"] += 1
             else:
-                logger.debug(f"Discarding finding {finding.id[:8]}: AI could not prove exploitable")
+                if advisory_mode:
+                    # Advisory mode: keep finding, tag as unconfirmed
+                    finding.metadata["ai_advisory"] = "unconfirmed"
+                    finding.metadata["ai_confidence"] = result.confidence if result else 0.0
+                    finding.metadata["ai_exploitable"] = False
+                    validated_findings.append(finding)
+                    logger.debug(f"Advisory: keeping finding {finding.id[:8]} (AI unconfirmed)")
+                else:
+                    logger.debug(f"Discarding finding {finding.id[:8]}: AI could not prove exploitable")
                 self.stats["discarded"] += 1
         
         return validated_findings
@@ -658,17 +704,28 @@ ZERO FALSE POSITIVES MANDATE: Mark is_exploitable=true ONLY if you can provide a
         await self.rate_limiter.acquire()
         self.stats["api_calls"] += 1
         
-        # Build prompt
+        # Build prompt — Phase 6: use vulnerability-specific prompts
         source = finding.metadata.get("source", "unknown")
         sink = finding.metadata.get("sink", "unknown")
         
-        prompt = self.EXPLOITABILITY_PROMPT.format(
-            vuln_type=vuln_type,
-            source=source,
-            sink=sink,
-            flow_path=flow_path,
-            code_snippet=code_snippet
-        )
+        try:
+            from jsanalyzer.validation.vuln_specific_prompts import build_prompt
+            prompt = build_prompt(
+                vuln_type=vuln_type,
+                source=source,
+                sink=sink,
+                flow_path=flow_path,
+                code_snippet=code_snippet
+            )
+        except ImportError:
+            # Fallback to legacy generic prompt
+            prompt = self.EXPLOITABILITY_PROMPT.format(
+                vuln_type=vuln_type,
+                source=source,
+                sink=sink,
+                flow_path=flow_path,
+                code_snippet=code_snippet
+            )
         
         # Try each provider
         last_error = None
@@ -707,6 +764,38 @@ ZERO FALSE POSITIVES MANDATE: Mark is_exploitable=true ONLY if you can provide a
         source = finding.metadata.get("source", "")
         sink = finding.metadata.get("sink", "")
         return f"{source} -> {sink}"
+
+    def _blend_confidence(self, finding: Finding, ai_result: AIValidationResult) -> Finding:
+        """
+        Phase 6: Blend AST engine confidence with AI validation confidence.
+        
+        Formula: final = 0.4 * ast_score + 0.6 * ai_score
+        AI gets higher weight because it does semantic analysis.
+        
+        If AI says NOT exploitable, significantly reduce confidence.
+        If AI says exploitable with high confidence, boost it.
+        """
+        ast_conf = finding.confidence / 100.0 if finding.confidence > 1 else finding.confidence
+        ai_conf = ai_result.confidence
+        
+        if ai_result.is_exploitable:
+            # Boost: weighted blend favoring AI
+            blended = 0.4 * ast_conf + 0.6 * ai_conf
+            # Ensure minimum of original confidence (don't downgrade confirmed vulns)
+            blended = max(blended, ast_conf)
+        else:
+            # Penalize: AI says not exploitable
+            blended = 0.3 * ast_conf + 0.1 * ai_conf
+        
+        finding.confidence = round(blended * 100, 1)
+        finding.metadata['confidence_blend'] = {
+            'ast_confidence': round(ast_conf, 3),
+            'ai_confidence': round(ai_conf, 3),
+            'blended': round(blended, 3),
+            'ai_exploitable': ai_result.is_exploitable,
+        }
+        
+        return finding
     
     def get_stats(self) -> Dict[str, Any]:
         """Get validation statistics."""

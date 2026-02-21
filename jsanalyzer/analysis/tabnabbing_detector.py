@@ -24,14 +24,38 @@ class TabnabbingDetector:
     def __init__(self):
         self.source_code: str = ""
     
+    def _opens_in_new_context(self, window_open_call: str) -> bool:
+        """Check if window.open creates a new browsing context.
+        
+        Only _blank (or no target) creates new context with window.opener risk.
+        Same-context targets (_self, _parent, _top) are safe.
+        
+        Args:
+            window_open_call: The full window.open(...) call text
+            
+        Returns:
+            True if opens in new context (_blank), False otherwise
+        """
+        # Quick text check: if any safe target string literal appears in the call
+        # This handles both simple and complex (e.g., .concat()) calls
+        safe_targets = ['_self', '_parent', '_top']
+        
+        call_lower = window_open_call.lower()
+        for target in safe_targets:
+            # Check for string literal: "_self", '_self'
+            if f'"{target}"' in call_lower or f"'{target}'" in call_lower:
+                return False  # Opens in same context - SAFE
+        
+        return True  # Assume new context if no safe target found
+    
     def detect(self, parsed_file: Any) -> List[Finding]:
+        """Detect tabnabbing vulnerabilities."""
         if hasattr(parsed_file, 'content'):
             source_code = parsed_file.content
             file_path = parsed_file.file_path or "unknown"
         else:
             source_code = str(parsed_file)
             file_path = "unknown"
-        """Detect tabnabbing vulnerabilities."""
         self.source_code = source_code
         findings: List[Finding] = []
         
@@ -45,13 +69,27 @@ class TabnabbingDetector:
                 findings.append(self._create_finding(line, tag[:60], file_path, "anchor"))
         
         # JS: window.open without noopener
-        pattern = r'window\.open\s*\([^)]*\)'
-        for match in re.finditer(pattern, source_code):
-            call = match.group(0)
+        # Use balanced paren matching to handle nested .concat() calls
+        for match in re.finditer(r'window\.open\s*\(', source_code):
+            start_idx = match.end() - 1  # Position of '('
+            depth = 1
+            idx = match.end()
+            while idx < len(source_code) and depth > 0:
+                if source_code[idx] == '(':
+                    depth += 1
+                elif source_code[idx] == ')':
+                    depth -= 1
+                idx += 1
+            call = source_code[match.start():idx]
             line = source_code[:match.start()].count('\n') + 1
             
+            # Skip if opens in same context (_self, _parent, _top)
+            if not self._opens_in_new_context(call):
+                continue
+            
+            # Only flag if opens in new context WITHOUT noopener
             if 'noopener' not in call.lower():
-                findings.append(self._create_finding(line, call[:60], file_path, "window_open"))
+                findings.append(self._create_finding(line, call[:80], file_path, "window_open"))
         
         return findings
     

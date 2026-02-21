@@ -9,11 +9,13 @@ Features:
 
 import logging
 import os
+import inspect
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from jsanalyzer.progress import progress_bar, progress_counter
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location
 from jsanalyzer.core.config import Config
 from jsanalyzer.analysis import (
@@ -31,6 +33,8 @@ from jsanalyzer.analysis import (
     BusinessLogicFuzzer,
     # ADVANCED DETECTORS (Expert-Level)
     NoSQLInjectionDetector, ServerSideJSInjectionDetector,
+    # P2: Mass Assignment Detector
+    MassAssignmentDetector,
     # CONFIDENCE CALIBRATION
     ConfidenceCalibrator, calibrate_findings
 )
@@ -72,6 +76,16 @@ from jsanalyzer.analysis.advanced_business_logic_analyzer import (
 
 # Shared AST parser (single instance for reuse)
 from jsanalyzer.analysis.ast_parser import ASTParser
+
+# PERFORMANCE: Unified AST Index (single-pass, eliminates redundant walks)
+from jsanalyzer.analysis.ast_index import ASTIndex
+
+# PHASE 3: New detection depth detectors
+from jsanalyzer.analysis.dom_clobbering_detector import DOMClobberingDetector
+from jsanalyzer.analysis.csp_bypass_detector import CSPBypassDetector
+from jsanalyzer.analysis.service_worker_detector import ServiceWorkerDetector
+from jsanalyzer.analysis.finding_deduplicator import FindingDeduplicator
+from jsanalyzer.analysis.circuit_breaker import CircuitBreaker
 
 logger = logging.getLogger(__name__)
 
@@ -124,20 +138,31 @@ class JSAnalyzer:
             OAuthDetector(),
             EvalDetector(),
             SensitiveDataFlowDetector(),
-            SensitiveDataFlowDetector(),
             AttributeInjectionDetector(),
             BusinessLogicFuzzer(),
             # Expert-Level Advanced Detectors
             NoSQLInjectionDetector(),
             ServerSideJSInjectionDetector(),
+            # P2: Mass Assignment Detector (critical for Node.js apps)
+            MassAssignmentDetector(),
             # PHASE 16: Framework-Specific Detectors
             ReactSecurityDetector(),
             NextJSSecurityDetector(),
-            VueSecurityDetector()
+            VueSecurityDetector(),
+            # PHASE 3: Deep detection detectors
+            DOMClobberingDetector(),
+            CSPBypassDetector(),
+            ServiceWorkerDetector(),
         ]
         
         # Initialize confidence calibrator
         self.confidence_calibrator = ConfidenceCalibrator()
+        
+        # Initialize finding deduplicator
+        self._deduplicator = FindingDeduplicator()
+        
+        # Initialize circuit breaker for detector fault tolerance
+        self._circuit_breaker = CircuitBreaker(failure_threshold=3, recovery_timeout=60.0)
         
         # Initialize Claude-style semantic reasoning engine
         self.claude_engine = ClaudeStyleEngine(
@@ -163,6 +188,14 @@ class JSAnalyzer:
             max_workers=int(os.environ.get("JSANALYZER_WORKERS", 4))
         )
         logger.info("Performance: hash cache, incremental analysis, parallel scheduler initialized")
+        
+        # PERFORMANCE: Cache inspect.signature() results (avoid per-detector-per-file reflection)
+        self._detector_signatures = {}
+        for det in self.detectors:
+            try:
+                self._detector_signatures[id(det)] = inspect.signature(det.detect)
+            except (ValueError, TypeError):
+                self._detector_signatures[id(det)] = None
         
         # Initialize symbolic executor (INTEGRATION)
         self.symbolic_executor = SymbolicExecutor()
@@ -247,10 +280,43 @@ class JSAnalyzer:
         except Exception as e:
             logger.error(f"Unexpected AST parsing error for {file_path}: {e}", exc_info=True)
         
+        # ── Build Unified AST Index (single-pass, shared by all engines) ──
+        ast_index = None
+        try:
+            if shared_ast:
+                ast_index = ASTIndex.build(self._shared_parser, shared_ast, code)
+                parsed_file._ast_index = ast_index
+                logger.debug(f"AST Index: {ast_index.stats}")
+            else:
+                parsed_file._ast_index = None
+        except Exception as e:
+            logger.warning(f"AST indexing failed for {file_path}: {e}")
+            parsed_file._ast_index = None
+        
+        # ── Early bailout for clean files ──────────────────────────
+        # If the file has no known sinks AND no known sources, skip heavy analysis
+        _skip_heavy_analysis = False
+        if ast_index:
+            try:
+                from jsanalyzer.analysis.taint_engine import TAINT_SINKS, TAINT_SOURCES
+                sink_names = set(TAINT_SINKS.keys()) if isinstance(TAINT_SINKS, dict) else set()
+                source_names = set(TAINT_SOURCES.keys()) if isinstance(TAINT_SOURCES, dict) else set()
+                
+                if sink_names and source_names:
+                    has_sinks = ast_index.has_any_sinks(sink_names)
+                    has_sources = ast_index.has_any_sources(source_names)
+                    if not has_sinks and not has_sources:
+                        _skip_heavy_analysis = True
+                        logger.debug(f"Early bailout: {file_path} has no sinks or sources, skipping heavy analysis")
+            except ImportError:
+                pass
+            except Exception as e:
+                logger.debug(f"Early bailout check failed: {e}")
+        
         # ── Run symbolic execution (using shared AST) ──────
         symbolic_state = None
         try:
-            if shared_ast:
+            if shared_ast and not _skip_heavy_analysis:
                 symbolic_state = self.symbolic_executor.execute(shared_ast, code)
                 logger.debug(f"Symbolic execution: {len(symbolic_state.memory)} variables, "
                            f"{len(symbolic_state.tainted_vars)} tainted")
@@ -264,10 +330,13 @@ class JSAnalyzer:
         
         # ── Pre-compute taint flows (shared by all detectors) ──────
         try:
-            from jsanalyzer.analysis.inverse_taint_engine import InverseTaintEngine
-            _taint_engine = InverseTaintEngine()
-            parsed_file._taint_flows = _taint_engine.analyze(parsed_file, context=context)
-            logger.debug(f"Pre-computed {len(parsed_file._taint_flows)} taint flows")
+            if not _skip_heavy_analysis:
+                from jsanalyzer.analysis.inverse_taint_engine import InverseTaintEngine
+                _taint_engine = InverseTaintEngine()
+                parsed_file._taint_flows = _taint_engine.analyze(parsed_file, context=context)
+                logger.debug(f"Pre-computed {len(parsed_file._taint_flows)} taint flows")
+            else:
+                parsed_file._taint_flows = []
         except ImportError as e:
             logger.debug(f"Taint engine not available: {e}")
             parsed_file._taint_flows = []
@@ -379,99 +448,48 @@ class JSAnalyzer:
                     all_findings.append(finding)
         except Exception as e:
             logger.warning(f"Advanced business logic analysis failed: {e}", exc_info=True)
-        
-        # ── PHASE 2A: Advanced Business Logic Analysis (expert-level) ──
-        try:
-            logger.debug("Running advanced business logic analysis...")
-            
-            # Build function map from AST for deeper analysis
-            function_map = None
-            if shared_ast:
-                try:
-                    function_map = self._extract_function_map(shared_ast, code)
-                except Exception:
-                    pass
-            
-            # Run comprehensive business logic analysis
-            bl_result = self.advanced_bl_analyzer.analyze_business_logic(
-                code=code,
-                function_map=function_map
-            )
-            
-            if bl_result and bl_result.get('logic_flaws'):
-                logger.info(f"Advanced BL analyzer: {len(bl_result['logic_flaws'])} logic flaws found, "
-                           f"risk_score={bl_result.get('risk_score', 0):.1f}")
-                
-                # Convert LogicFlaw objects to Finding objects
-                for flaw in bl_result['logic_flaws']:
-                    # Map severity to Severity enum
-                    sev_map = {
-                        'critical': Severity.CRITICAL,
-                        'high': Severity.HIGH,
-                        'medium': Severity.MEDIUM,
-                        'low': Severity.LOW
-                    }
-                    severity = sev_map.get(flaw.severity.lower(), Severity.MEDIUM)
-                    
-                    finding = Finding(
-                        vulnerability_type=VulnerabilityType.BUSINESS_LOGIC,
-                        title=f"Business Logic Flaw: {flaw.flaw_type}",
-                        description=f"{flaw.description}\n\n**Attack Scenario**: {flaw.attack_scenario}\n\n"
-                                   f"**Business Impact**: {flaw.business_impact}",
-                        severity=severity,
-                        source_url=file_path,
-                        location=Location(
-                            file_path=file_path,
-                            line_start=1,
-                            line_end=1,
-                            code_snippet=code[:200] if code else ''
-                        ),
-                        context_score=90 if severity == Severity.CRITICAL else 80,
-                        metadata={
-                            'flaw_type': flaw.flaw_type,
-                            'affected_flow': flaw.affected_flow,
-                            'affected_steps': flaw.affected_steps,
-                            'business_impact': flaw.business_impact,
-                            'remediation': flaw.remediation,
-                            'cwe': flaw.cwe,
-                            'detected_flows': bl_result.get('detected_flows', []),
-                            'risk_score': bl_result.get('risk_score', 0),
-                            'advanced_bl_enhanced': True
-                        }
-                    )
-                    all_findings.append(finding)
-        except Exception as e:
-            logger.warning(f"Advanced business logic analysis failed: {e}", exc_info=True)
 
         # ── Parallel detector execution ────────────────────────────
         max_workers = int(os.environ.get("JSANALYZER_WORKERS", 4))
         
         def _run_detector(detector):
-            """Run a single detector (thread-safe — each receives the same parsed_file)."""
+            """Run a single detector with circuit-breaker protection."""
+            det_name = detector.__class__.__name__
+            
+            # Circuit breaker: skip detectors that are consistently failing
+            if not self._circuit_breaker.should_execute(det_name):
+                logger.debug(f"Circuit open for {det_name}, skipping")
+                return []
+            
             try:
-                sig = inspect.signature(detector.detect)
+                sig = self._detector_signatures.get(id(detector))
                 
                 # Check if detector supports symbolic_state parameter
-                if 'symbolic_state' in sig.parameters and symbolic_state:
+                if sig and 'symbolic_state' in sig.parameters and symbolic_state:
                     findings = detector.detect(parsed_file, symbolic_state=symbolic_state, context=context)
-                elif 'context' in sig.parameters and context is not None:
+                elif sig and 'context' in sig.parameters and context is not None:
                     findings = detector.detect(parsed_file, context=context)
                 else:
                     findings = detector.detect(parsed_file)
-                logger.debug(f"{detector.__class__.__name__}: {len(findings)} findings")
+                logger.debug(f"{det_name}: {len(findings)} findings")
+                self._circuit_breaker.record_success(det_name)
                 return findings
             except Exception as e:
-                logger.error(f"{detector.__class__.__name__} error: {e}")
+                self._circuit_breaker.record_failure(det_name, str(e))
+                logger.error(f"{det_name} error: {e}")
                 return []
         
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(_run_detector, det): det for det in self.detectors}
+            pbar = progress_counter(len(self.detectors), desc="  ⚡ Detectors", unit="det")
             for future in as_completed(futures):
                 try:
                     all_findings.extend(future.result())
                 except Exception as e:
                     det = futures[future]
                     logger.error(f"{det.__class__.__name__} future error: {e}")
+                pbar.update(1)
+            pbar.close()
         
         # ── PHASE 9: Claude-style semantic enhancement ────────────────
         try:
@@ -510,8 +528,10 @@ class JSAnalyzer:
                 traditional_findings=all_findings
             )
             
-            # Enhance findings with semantic context
-            all_findings = claude_result.semantic_findings
+            # FIXED: Merge semantic findings instead of replacing all_findings
+            # Original code overwrote all detector + workflow + business logic findings
+            if claude_result and hasattr(claude_result, 'semantic_findings'):
+                all_findings.extend(claude_result.semantic_findings)
             
             # Add business logic findings
             for bl_finding in claude_result.business_logic_findings:
@@ -581,6 +601,9 @@ class JSAnalyzer:
                     all_findings.append(chain_finding)
         except Exception as e:
             logger.warning(f"Attack chain correlation failed: {e}", exc_info=True)
+        
+        # ── Deduplicate findings ──────────────────────────────────────
+        all_findings = self._deduplicator.deduplicate(all_findings)
         
         return all_findings
     
@@ -674,11 +697,11 @@ class JSAnalyzer:
                 
             except Exception as e:
                 logger.warning(f"Parallel scan failed, falling back to sequential: {e}")
-                for js_file in js_files:
+                for js_file in progress_bar(js_files, desc="🔍 Scanning files", unit="file"):
                     findings = self.scan_file(js_file)
                     all_findings.extend(findings)
         else:
-            for js_file in js_files:
+            for js_file in progress_bar(js_files, desc="🔍 Scanning files", unit="file"):
                 findings = self.scan_file(js_file)
                 all_findings.extend(findings)
         
@@ -765,7 +788,7 @@ class JSAnalyzer:
         
         logger.info(f"   Correlations: {len(reasoning_result['correlations'])}")
         logger.info(f"   Exploit chains: {len(reasoning_result['exploit_chains'])}")
-        logger.info(f"   Vulnerability clusters: {len(reasoning_result['clusters_found'])}")
+        logger.info(f"   Vulnerability clusters: {self.stats['clusters_found']}")
         
         # Use prioritized findings from unified reasoning
         validated_findings = reasoning_result['prioritized_findings']
@@ -790,7 +813,7 @@ class JSAnalyzer:
         
         # Step 5: Generate POCs
         logger.info("[5/6] Generating POCs...")
-        for finding in final_findings:
+        for finding in progress_bar(final_findings, desc="🧪 Generating POCs", unit="poc"):
             try:
                 self.poc_generator.generate(finding)
             except Exception as e:

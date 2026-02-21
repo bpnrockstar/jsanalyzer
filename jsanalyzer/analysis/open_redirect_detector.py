@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location, GateResult
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
 from jsanalyzer.analysis.inverse_taint_engine import InverseTaintEngine
-from jsanalyzer.analysis.taint_engine import TaintType  # Keep TaintType if needed, or remove if unused
+from jsanalyzer.analysis.taint_engine import TaintType
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine  # Keep TaintType if needed, or remove if unused
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ class OpenRedirectDetector:
         self.parser = ASTParser()
         self.taint_engine = InverseTaintEngine()
         self.source_code: str = ""
+        self._query_engine: Optional[ASTQueryEngine] = None
     
     
     def detect(self, parsed_file: Any, context=None) -> List[Finding]:
@@ -79,6 +81,12 @@ class OpenRedirectDetector:
         ast = parsed_file.ast if hasattr(parsed_file, 'ast') else self.parser.parse(self.source_code)
         if not ast:
             return findings
+
+        # Initialize AST Query Engine
+        try:
+            self._query_engine = ASTQueryEngine(ast, self.source_code, self.parser)
+        except Exception:
+            self._query_engine = None
 
         # Run taint analysis using shared AST (InverseTaintEngine)
         # Pass AnalyzabilityContext for minification-aware filtering
@@ -102,7 +110,37 @@ class OpenRedirectDetector:
         return findings
 
     def _has_url_validation(self, node: ASTNode) -> bool:
-        """Check if URL is validated before redirect."""
+        """Check if URL is validated before redirect using AST."""
+        if not self._query_engine:
+            return self._has_url_validation_text(node)
+
+        # 1. Guard calls (isSafeUrl, checkDomain, etc.)
+        # Note: VALIDATION_PATTERNS has generic terms, we need to be more specific for calls
+        validation_calls = {
+            'isSafeUrl', 'isAllowedUrl', 'checkDomain', 'validateUrl', 'isValid',
+            'startsWith', 'includes', 'match', 'test', 'indexOf'
+        }
+        if self._query_engine.is_guarded_by_call(node, validation_calls):
+            return True
+
+        # 2. Guard conditions (binary checks)
+        guard = self._query_engine.get_guard_info(node)
+        if guard:
+            test = guard.test_text.lower()
+            # Hostname/Origin checks
+            if 'hostname' in test or 'origin' in test:
+                return True
+            # Allowlist/Whitelist checks
+            if 'whitelist' in test or 'allowlist' in test:
+                return True
+            # Protocol checks (checking for javascript:)
+            if 'protocol' in test and ('===' in test or '!=' in test):
+                return True
+        
+        return False
+
+    def _has_url_validation_text(self, node: ASTNode) -> bool:
+        """Legacy text-based validation check."""
         line = node.line
         lines = self.source_code.split('\n')
         

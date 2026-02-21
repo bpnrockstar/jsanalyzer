@@ -24,6 +24,7 @@ wheels/
 venv/
 ENV/
 env/
+.venv/
 
 # IDE
 .vscode/
@@ -36,6 +37,13 @@ env/
 .env
 *.env
 !.env.example
+
+# Documentation (dev notes only)
+PHASE*.md
+IMPLEMENTATION*.md
+FALSE_POSITIVE*.md
+*_ROADMAP.md
+*_COMPLETION.md
 
 # Test & Debug Files
 debug*.txt
@@ -64,6 +72,13 @@ vuln_sample.js
 *_vuln_lab.js
 test.com/
 test_ssrf_fix.py
+verify_all_fixes.py
+verify_scan.json
+test_all_fixes.json
+verify_fixes.json
+temp_*.py
+examples/
+tests/
 
 # Logs
 *.log
@@ -73,6 +88,20 @@ logs/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Scan State & Caches
+*.sqlite
+.ai_cache/
+.pytest_cache/
+.venv/
+.jsanalyzer/
+.jsanalyzer_cache/
+scan_log.txt
+
+# Large test artifacts
+large_test_file.js
+phase1_test*
+benchmark_v1.js
 
 # Temporary Files
 *.tmp

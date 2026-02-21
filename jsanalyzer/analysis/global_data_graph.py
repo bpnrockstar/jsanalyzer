@@ -535,3 +535,148 @@ class GlobalDataGraph:
                     'metadata': mutation,
                 })
         return facts
+
+    # =====================================================================
+    # PHASE 5 — Cross-File Taint Integration
+    # =====================================================================
+
+    def ingest_taint_results(self, file_path: str,
+                             tainted_vars: List[str],
+                             taint_flows: List[Any] = None) -> None:
+        """
+        After TaintEngine analyzes a file, feed its taint results back
+        into the GlobalDataGraph so taint propagates across files.
+        
+        If file A exports a tainted variable, every file importing it
+        should know that variable carries taint.
+        
+        Args:
+            file_path: Absolute path to the analyzed file.
+            tainted_vars: List of variable names marked as tainted.
+            taint_flows: Optional list of TaintFlow objects from the engine.
+        """
+        for var_name in tainted_vars:
+            key = (file_path, var_name)
+            sym = self._symbols.get(key)
+            if sym:
+                sym.is_tainted = True
+                if not sym.taint_type:
+                    sym.taint_type = "USER_INPUT"
+            else:
+                # Register as a tainted non-exported symbol
+                # (still useful if re-exported or accessed via namespace)
+                self._symbols[key] = GlobalSymbol(
+                    name=var_name,
+                    file_path=file_path,
+                    line=0,
+                    is_tainted=True,
+                    taint_type="USER_INPUT",
+                    exported=False,
+                )
+
+        # If we have flow data, check if any sinks involve exported symbols
+        if taint_flows:
+            for flow in taint_flows:
+                source_name = getattr(flow, 'source_name', '') or \
+                              getattr(getattr(flow, 'source', None), 'name', '')
+                if source_name:
+                    key = (file_path, source_name)
+                    if key in self._symbols:
+                        self._symbols[key].is_tainted = True
+
+    def get_imported_taint_for_file(
+        self, file_path: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Get all tainted symbols imported into a specific file.
+        
+        Used by TaintEngine to inject cross-file taint sources
+        before per-file analysis begins.
+        
+        Returns list of dicts:
+            [{
+                'variable': 'getUser',
+                'source_file': '/app/services/user.js',
+                'taint_type': 'USER_INPUT',
+                'confidence': 0.85
+            }, ...]
+        """
+        results = []
+        
+        for edge in self._edges:
+            if edge.dst_file != file_path:
+                continue
+            
+            # Check if the source symbol is tainted
+            src_key = (edge.src_file, edge.src_name)
+            src_sym = self._symbols.get(src_key)
+            
+            if src_sym and src_sym.is_tainted:
+                results.append({
+                    'variable': edge.dst_name,
+                    'source_file': edge.src_file,
+                    'source_name': edge.src_name,
+                    'taint_type': src_sym.taint_type or 'USER_INPUT',
+                    'confidence': edge.confidence,
+                    'edge_kind': edge.kind.value,
+                })
+        
+        return results
+
+    def get_cross_file_findings(self) -> List[Dict[str, Any]]:
+        """
+        After all files are analyzed, generate cross-file vulnerability findings.
+        
+        These are taint flows that span 2+ files, e.g.:
+        routes.js → service.js → db.js (SQL injection)
+        
+        Returns list of structured finding dicts ready for reporting.
+        """
+        findings = []
+        
+        # Find all tainted symbols that flow to other files
+        for edge in self._edges:
+            src_key = (edge.src_file, edge.src_name)
+            dst_key = (edge.dst_file, edge.dst_name)
+            
+            src_sym = self._symbols.get(src_key)
+            dst_sym = self._symbols.get(dst_key)
+            
+            if not src_sym or not src_sym.is_tainted:
+                continue
+            if not dst_sym:
+                continue
+            
+            # Check if the destination has downstream sinks
+            # by checking if taint propagated further
+            downstream_tainted = []
+            for fwd_key in self._forward.get(dst_key, []):
+                fwd_sym = self._symbols.get(fwd_key)
+                if fwd_sym and fwd_sym.is_tainted:
+                    downstream_tainted.append(fwd_key)
+            
+            # Calculate confidence based on hop distance
+            reachable, path = self.is_reachable(
+                edge.src_file, edge.src_name,
+                edge.dst_file, edge.dst_name
+            )
+            
+            hop_count = len(path) - 1 if path else 1
+            confidence = max(0.5, 1.0 - (hop_count * 0.15))
+            
+            findings.append({
+                'type': 'cross_file_taint_flow',
+                'source_file': edge.src_file,
+                'source_symbol': edge.src_name,
+                'source_taint_type': src_sym.taint_type,
+                'dest_file': edge.dst_file,
+                'dest_symbol': edge.dst_name,
+                'hop_count': hop_count,
+                'confidence': round(confidence, 2),
+                'path': [(f, n) for f, n in path] if path else [],
+                'downstream_count': len(downstream_tainted),
+                'edge_kind': edge.kind.value,
+            })
+        
+        logger.info(f"Phase 5: Generated {len(findings)} cross-file findings")
+        return findings

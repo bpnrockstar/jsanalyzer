@@ -15,6 +15,12 @@ from typing import Dict, List, Optional, Any, Set, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
+# UNIFIED: Import canonical taint sources from the single source of truth
+from jsanalyzer.analysis.taint_engine import (
+    TAINT_SOURCES as _CANONICAL_TAINT_SOURCES,
+    TaintType,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,6 +61,18 @@ class DataFlow:
     confidence: float = 0.0
 
 
+# ── Map TaintType enum to human-readable labels ──
+_TAINT_TYPE_LABEL_MAP = {
+    TaintType.URL: 'url',
+    TaintType.STORAGE: 'storage',
+    TaintType.DOM: 'dom',
+    TaintType.POSTMESSAGE: 'postmessage',
+    TaintType.USER_INPUT: 'user_input',
+    TaintType.ZIP_ENTRY: 'zip_entry',
+    TaintType.UNKNOWN: 'unknown',
+}
+
+
 class SemanticAnalyzer:
     """
     Semantic code analysis engine.
@@ -63,36 +81,12 @@ class SemanticAnalyzer:
     cannot be captured with simple regex matching.
     """
     
-    # User-controlled sources (taint origins)
+    # UNIFIED: Derive taint sources from canonical taint_engine.TAINT_SOURCES
+    # Maps source name → human-readable type label (preserving the dict format
+    # needed by _find_sources() and _track_variables())
     TAINT_SOURCES = {
-        # URL/Location
-        'location.hash': 'url_fragment',
-        'location.search': 'query_string',
-        'location.href': 'full_url',
-        'location.pathname': 'url_path',
-        'document.URL': 'document_url',
-        'document.documentURI': 'document_uri',
-        'document.referrer': 'referrer',
-        
-        # Window
-        'window.name': 'window_name',
-        'window.opener': 'opener_reference',
-        
-        # Storage
-        'localStorage.getItem': 'local_storage',
-        'sessionStorage.getItem': 'session_storage',
-        'document.cookie': 'cookie',
-        
-        # DOM
-        'element.value': 'form_input',
-        'event.data': 'message_data',
-        
-        # Server-side (Node.js)
-        'req.body': 'request_body',
-        'req.query': 'query_params',
-        'req.params': 'url_params',
-        'req.cookies': 'cookies',
-        'req.headers': 'headers',
+        name: _TAINT_TYPE_LABEL_MAP.get(ttype, ttype.value)
+        for name, (ttype, _desc) in _CANONICAL_TAINT_SOURCES.items()
     }
     
     # Dangerous sinks (execution points)

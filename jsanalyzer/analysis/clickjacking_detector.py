@@ -26,13 +26,14 @@ class ClickjackingDetector:
         self.source_code: str = ""
     
     def detect(self, parsed_file: Any) -> List[Finding]:
+        """Detect clickjacking vulnerabilities."""
         if hasattr(parsed_file, 'content'):
             source_code = parsed_file.content
             file_path = parsed_file.file_path or "unknown"
         else:
             source_code = str(parsed_file)
             file_path = "unknown"
-        """Detect clickjacking vulnerabilities."""
+        
         self.source_code = source_code
         findings: List[Finding] = []
         

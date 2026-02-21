@@ -911,7 +911,7 @@ class POCGenerator:
     def _gen_secret(self, finding: Finding, url: str) -> Dict[str, Any]:
         """Generate hardcoded secret PoC - separates evidence from manual verification."""
         key_name = finding.metadata.get("key_name", "apiKey")
-        masked = finding.metadata.get("masked_value", "****")
+        raw_value = finding.metadata.get("secret_value", finding.metadata.get("masked_value", "****"))
         secret_type = finding.metadata.get("secret_type", "API Key")
         line_number = finding.location.line_start if finding.location else 0
         
@@ -920,12 +920,12 @@ class POCGenerator:
             "file": url,
             "line": line_number,
             "variable": key_name,
-            "masked_value": masked,
+            "value": raw_value,  # Full unmasked value for searching
             "type": secret_type,
         }
         
         # This is the PROOF (not manual steps)
-        proof_snippet = finding.location.code_snippet if finding.location else f"const {key_name} = '{masked}'"
+        proof_snippet = finding.location.code_snippet if finding.location else f"const {key_name} = '{raw_value}'"
         
         return {
             "payload": proof_snippet,  # Actual code evidence
@@ -937,11 +937,11 @@ class POCGenerator:
                 f"  - Line: {line_number}",
                 f"  - Variable: `{key_name}`",
                 f"  - Type: {secret_type}",
-                f"  - Value: `{masked}` (masked in report)",
+                f"  - Value: `{raw_value}` (full value for searching in codebase)",
             ],
             "manual_verification": [
                 "**Manual Verification Steps (if needed):**",
-                "1. Retrieve full value from source",
+                "1. Search for this exact value in your source files",
                 f"2. Identify service (AWS/Stripe/etc.) from {secret_type}",
                 "3. Test credential validity (use read-only test if possible)",
                 "4. Report to security team for rotation"

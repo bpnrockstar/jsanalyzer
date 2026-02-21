@@ -249,9 +249,17 @@ class InfoDisclosureDetector:
 
         lower = stripped.lower()
 
-        # Internal URL
+        # Internal URL - but skip development conditionals
         for prefix in _INTERNAL_PREFIXES:
             if lower.startswith(prefix):
+                # Check if this is inside a development-only conditional
+                if self._is_development_only(line_num):
+                    return None  # Skip - this is dev-only code
+                
+                # Check if this is just a public redirect/endpoint (not sensitive)
+                if self._is_public_endpoint(stripped):
+                    return None  # Skip - public endpoint, not info disclosure
+                
                 seen.add(line_num)
                 return InfoDisclosureCheck(
                     disclosure_type='internal_url',
@@ -298,6 +306,82 @@ class InfoDisclosureDetector:
             severity='LOW',
             node=node,
         )
+    
+    # ---- Context validation helpers --------------------------------------
+    
+    def _is_development_only(self, line_num: int) -> bool:
+        """Check if code is inside a development-only conditional.
+        
+        Common patterns:
+        - if (hostname === "localhost")
+        - if (process.env.NODE_ENV === "development")
+        - if (isDevelopment)
+        """
+        lines = self.source_code.split('\n')
+        # Check surrounding 10 lines for development conditionals
+        start = max(0, line_num - 10)
+        end = min(len(lines), line_num + 1)
+        context = '\n'.join(lines[start:end])
+        
+        dev_patterns = [
+            'hostname === "localhost"',
+            "hostname === 'localhost'",
+            'location.hostname === "localhost"',
+            'NODE_ENV === "development"',
+            "NODE_ENV === 'development'",
+            'isDevelopment',
+            'isLocalhost',
+            '__DEV__',
+        ]
+        
+        return any(pattern in context for pattern in dev_patterns)
+    
+    def _is_public_endpoint(self, url: str) -> bool:
+        """Check if URL is a public endpoint (not sensitive info disclosure).
+        
+        Public endpoints that are safe:
+        - Error pages (/error, /sos, /404)
+        - Login/auth pages (/login, /auth)
+        - Public API routes without credentials
+        
+        Sensitive (should flag):
+        - Admin panels (/admin, /dashboard)
+        - Debug endpoints (/debug, /_debug)
+        - Internal APIs (/api/internal)
+        """
+        url_lower = url.lower()
+        
+        # Check for sensitive paths FIRST (higher priority)
+        # These should ALWAYS be flagged regardless of other path segments
+        sensitive_paths = [
+            '/admin', '/dashboard', '/panel',
+            '/debug', '/_debug', '/internal',
+            '/config', '/settings', '/manage',
+        ]
+        
+        for sensitive_path in sensitive_paths:
+            if sensitive_path in url_lower:
+                return False  # Sensitive - should be flagged
+        
+        # Safe public endpoints (only checked if no sensitive path found)
+        safe_paths = [
+            '/error', '/404', '/500', '/sos',
+            '/login', '/auth', '/signin', '/signup',
+            '/home', '/index', '/public',
+        ]
+        
+        for safe_path in safe_paths:
+            if safe_path in url_lower:
+                return True  # Public endpoint, not sensitive
+        
+        # If URL is just localhost root or basic port, consider it public
+        # (not exposing sensitive info)
+        if url_lower.endswith(':3000') or url_lower.endswith(':8080'):
+            # Just localhost with port, no path - not sensitive
+            return True
+        
+        # Default: if localhost URL without sensitive paths, consider public
+        return True
 
     # ------------------------------------------------------------------
     # Finding creation + gates

@@ -470,6 +470,172 @@ class SecretsDetector:
              self.verifier = SecretVerifier()
         else:
              self.verifier = None
+        
+        # COMBINED REGEX COMPILATION
+        self._compile_combined_patterns()
+
+    def _compile_combined_patterns(self):
+        """Compile all patterns into single regexes for O(1) matching."""
+        # 1. High Confidence Patterns
+        high_conf_parts = []
+        self.high_conf_map = {} # group_name -> (pattern_name, secret_type, confidence)
+        
+        for i, (name, (pattern, secret_type, confidence)) in enumerate(HIGH_CONFIDENCE_PATTERNS.items()):
+            group_name = f"HC_{i}"
+            # Use the pattern string if available, otherwise get it from the compiled pattern
+            regex_str = pattern.pattern if hasattr(pattern, 'pattern') else str(pattern)
+            high_conf_parts.append(f"(?P<{group_name}>{regex_str})")
+            self.high_conf_map[group_name] = (name, secret_type, confidence)
+            
+        try:
+            self.high_conf_regex = re.compile("|".join(high_conf_parts))
+        except re.error as e:
+            logger.error(f"Failed to compile high confidence regex: {e}")
+            self.high_conf_regex = None
+
+        # 2. General Patterns
+        general_parts = []
+        self.general_map = {} # group_name -> (pattern_name, secret_type)
+        
+        for i, (name, (pattern, secret_type)) in enumerate(SECRET_VALUE_PATTERNS.items()):
+            group_name = f"GP_{i}"
+            regex_str = pattern.pattern if hasattr(pattern, 'pattern') else str(pattern)
+            general_parts.append(f"(?P<{group_name}>{regex_str})")
+            self.general_map[group_name] = (name, secret_type)
+            
+        try:
+            self.general_regex = re.compile("|".join(general_parts))
+        except re.error as e:
+            logger.error(f"Failed to compile general regex: {e}")
+            self.general_regex = None
+
+        # 3. Secret Key Name Patterns (for assignment/property checks)
+        secret_name_parts = []
+        self.secret_name_map = {} # group_name -> (pattern, secret_type, min_entropy)
+        
+        for i, (pattern, (secret_type, min_entropy)) in enumerate(SECRET_PATTERNS.items()):
+            group_name = f"SN_{i}"
+            secret_name_parts.append(f"(?P<{group_name}>{pattern})")
+            self.secret_name_map[group_name] = (pattern, secret_type, min_entropy)
+            
+        try:
+            self.secret_key_regex = re.compile("|".join(secret_name_parts), re.IGNORECASE)
+        except re.error as e:
+            logger.error(f"Failed to compile secret key regex: {e}")
+            self.secret_key_regex = None
+
+        # 4. Public Key Patterns (Noise Filter)
+        public_key_parts = []
+        self.public_key_map = {} # group_name -> description
+        
+        for i, (pattern, description) in enumerate(PUBLIC_KEY_PATTERNS.items()):
+            group_name = f"PK_{i}"
+            public_key_parts.append(f"(?P<{group_name}>{pattern})")
+            self.public_key_map[group_name] = description
+            
+        try:
+            self.public_key_regex = re.compile("|".join(public_key_parts), re.IGNORECASE)
+        except re.error as e:
+            logger.error(f"Failed to compile public key regex: {e}")
+            self.public_key_regex = None
+            
+        # 5. Compile helper regexes for validation checks
+        self.url_path_regex = re.compile(r'^/[a-zA-Z0-9]')
+        self.file_ext_regex = re.compile(r'\.[a-zA-Z]{1,4}$')
+        self.encoding_table_regex = re.compile(r'[a-z]{10,}', re.IGNORECASE)
+
+    def _find_all_candidates(self, ast) -> List[SecretCandidate]:
+        """Find all secret candidates in a single pass (Optimization)."""
+        candidates = []
+        
+        for node in self.parser.walk(ast):
+            # Phase 1: Variable Assignments
+            if node.type == 'VariableDeclarator':
+                decl = node.node
+                if hasattr(decl, 'id') and hasattr(decl, 'init') and decl.init:
+                    var_name = self.parser.get_identifier_name(decl.id) or ""
+                    init = decl.init
+                    
+                    # Check if value is a string literal
+                    if hasattr(init, 'type') and init.type in ('Literal', 'dfs_string', 'string'):
+                        value = ""
+                        if hasattr(init, 'value') and init.value:
+                            value = str(init.value)
+                        elif hasattr(init, 'text'):
+                            text = init.text.decode('utf-8') if isinstance(init.text, bytes) else init.text
+                            value = text.strip('"\'')
+                        
+                        if value and self._is_secret_key_name(var_name) and len(value) >= self.min_length:
+                            entropy = self.calculate_entropy(value)
+                            secret_type = self._get_secret_type(var_name)
+                            candidates.append(SecretCandidate(
+                                value=value, key_name=var_name, line=node.line,
+                                entropy=entropy, secret_type=secret_type, node=node
+                            ))
+
+            # Phase 2: Object Properties
+            elif node.type == 'Property':
+                prop = node.node
+                if hasattr(prop, 'key') and hasattr(prop, 'value'):
+                    key_name = self.parser.get_identifier_name(prop.key) or ""
+                    value_node = prop.value
+                    
+                    if value_node and hasattr(value_node, 'type') and value_node.type in ('Literal', 'dfs_string', 'string'):
+                        value = ""
+                        if hasattr(value_node, 'value') and value_node.value:
+                            value = str(value_node.value)
+                        elif hasattr(value_node, 'text'):
+                            text = value_node.text.decode('utf-8') if isinstance(value_node.text, bytes) else value_node.text
+                            value = text.strip('"\'')
+                        
+                        if value and self._is_secret_key_name(key_name) and len(value) >= self.min_length:
+                            entropy = self.calculate_entropy(value)
+                            secret_type = self._get_secret_type(key_name)
+                            candidates.append(SecretCandidate(
+                                value=value, key_name=key_name, line=node.line,
+                                entropy=entropy, secret_type=secret_type, node=node
+                            ))
+
+            # Phase 3: Patterns in Literals (Check all literals as they are visited)
+            if node.type in ('Literal', 'dfs_string', 'string'):
+                literal = node.node
+                value = ""
+                if hasattr(literal, 'value') and isinstance(literal.value, str):
+                    value = literal.value
+                elif hasattr(literal, 'text'):
+                    text = literal.text.decode('utf-8') if isinstance(literal.text, bytes) else literal.text
+                    value = text.strip("'\"")
+                
+                if value and isinstance(value, str):
+                    # 1. Check High Confidence Regex
+                    if self.high_conf_regex:
+                        match = self.high_conf_regex.search(value)
+                        if match:
+                            group_name = match.lastgroup
+                            if group_name and group_name in self.high_conf_map:
+                                pattern_name, secret_type, confidence = self.high_conf_map[group_name]
+                                entropy = self.calculate_entropy(value)
+                                candidates.append(SecretCandidate(
+                                    value=value, key_name=pattern_name, line=node.line,
+                                    entropy=entropy, secret_type=secret_type, 
+                                    confidence_score=confidence, node=node
+                                ))
+                                continue # Found high confidence, skip general
+                    
+                    # 2. Check General Regex
+                    if self.general_regex:
+                        match = self.general_regex.search(value)
+                        if match:
+                            group_name = match.lastgroup
+                            if group_name and group_name in self.general_map:
+                                pattern_name, secret_type = self.general_map[group_name]
+                                entropy = self.calculate_entropy(value)
+                                candidates.append(SecretCandidate(
+                                    value=value, key_name=pattern_name, line=node.line,
+                                    entropy=entropy, secret_type=secret_type, node=node
+                                ))
+        
+        return candidates
     
     def detect(self, parsed_file: Any, symbolic_state: Optional[ExecutionState] = None, context=None) -> List[Finding]:
         """
@@ -490,17 +656,14 @@ class SecretsDetector:
         file_path = parsed_file.url
         ast = parsed_file.ast
         
+        # Performance Optimization: Split lines once and use list
+        source_lines = source_code.splitlines()
+        
         if not ast:
             return findings
         
-        # Phase 1: Find string literals in variable assignments
-        candidates.extend(self._find_assignment_secrets(ast))
-        
-        # Phase 2: Find object property secrets
-        candidates.extend(self._find_property_secrets(ast))
-        
-        # Phase 3: Check for known secret patterns in any string
-        candidates.extend(self._find_pattern_secrets(ast))
+        # Optimized Phase: Find all candidates in single AST pass
+        candidates.extend(self._find_all_candidates(ast))
         
         # Phase 4: Filter, validate, and score candidates
         for candidate in candidates:
@@ -537,7 +700,7 @@ class SecretsDetector:
                 continue
             
             # Apply confidence adjustments
-            candidate.confidence_score = self._calculate_confidence(candidate, source_code)
+            candidate.confidence_score = self._calculate_confidence(candidate, source_code, source_lines)
             
             # Skip low-confidence findings
             if candidate.confidence_score < self.MIN_REPORTABLE_CONFIDENCE:
@@ -548,14 +711,14 @@ class SecretsDetector:
                 continue
             
             if self._is_valid_secret(candidate):
-                finding = self._create_finding(candidate, source_code, file_path)
+                finding = self._create_finding(candidate, source_code, file_path, source_lines)
                 findings.append(finding)
         
         # SYMBOLIC EXECUTION ENHANCEMENT
         if symbolic_state:
             symbolic_findings_raw = self._detect_secrets_symbolic(parsed_file, symbolic_state, file_path)
             for symbolic_candidate in symbolic_findings_raw:
-                finding = self._create_finding(symbolic_candidate, source_code, file_path)
+                finding = self._create_finding(symbolic_candidate, source_code, file_path, source_lines)
                 findings.append(finding)
             logger.debug(f"Symbolic execution found {len(symbolic_findings_raw)} secret candidates")
         
@@ -634,17 +797,21 @@ class SecretsDetector:
             }
         
         # Check 6: Public key patterns in variable name
-        for pattern, description in PUBLIC_KEY_PATTERNS.items():
-            if re.search(pattern, key_name, re.IGNORECASE):
-                return {
-                    'is_noise': True,
-                    'reason': description,
-                    'action': 'drop'
-                }
+        if self.public_key_regex:
+            match = self.public_key_regex.search(key_name)
+            if match:
+                group_name = match.lastgroup
+                if group_name and group_name in self.public_key_map:
+                    description = self.public_key_map[group_name]
+                    return {
+                        'is_noise': True,
+                        'reason': description,
+                        'action': 'drop'
+                    }
         
         return {'is_noise': False, 'reason': ''}
     
-    def _calculate_confidence(self, candidate: SecretCandidate, source_code: str) -> int:
+    def _calculate_confidence(self, candidate: SecretCandidate, source_code: str, source_lines: List[str] = None) -> int:
         """
         Calculate confidence score (0-100) for a secret candidate.
         
@@ -707,7 +874,7 @@ class SecretsDetector:
         # Check surrounding code for test context
         # CRITICAL FIX: Exclude the secret value itself from surrounding code check
         # to prevent false negatives when secret values contain 'example', 'test', etc.
-        surrounding = self._get_surrounding_code(candidate, source_code, lines=3).lower()
+        surrounding = self._get_surrounding_code(candidate, source_code, lines=3, source_lines=source_lines).lower()
         # Remove the secret value from surrounding context check
         value_lower = candidate.value.lower()
         surrounding_without_value = surrounding.replace(value_lower, '')
@@ -782,10 +949,10 @@ class SecretsDetector:
     def _looks_like_path_or_url(self, value: str) -> bool:
         """Check if a value looks like a URL path, file path, or API endpoint."""
         # URL paths: /v2/customers, /api/users, etc.
-        if re.match(r'^/[a-zA-Z0-9]', value):
+        if self.url_path_regex.match(value):
             return True
         # File paths with extensions
-        if re.search(r'\.[a-zA-Z]{1,4}$', value) and '/' in value:
+        if self.file_ext_regex.search(value) and '/' in value:
             return True
         # Contains query parameters
         if '?' in value and '=' in value:
@@ -795,9 +962,13 @@ class SecretsDetector:
             return True
         return False
 
-    def _get_surrounding_code(self, candidate: SecretCandidate, source_code: str, lines: int = 3) -> str:
+    def _get_surrounding_code(self, candidate: SecretCandidate, source_code: str, lines: int = 3, source_lines: List[str] = None) -> str:
         """Get code surrounding the candidate for context analysis."""
-        all_lines = source_code.split('\n')
+        if source_lines:
+            all_lines = source_lines
+        else:
+            all_lines = source_code.split('\n')
+            
         start = max(0, candidate.line - lines - 1)
         end = min(len(all_lines), candidate.line + lines)
         return '\n'.join(all_lines[start:end])
@@ -890,7 +1061,6 @@ class SecretsDetector:
         """Find secrets matching known patterns in string literals."""
         candidates = []
         
-        
         for node in self.parser.walk(ast):
             if node.type in ('Literal', 'dfs_string', 'string'):
                 literal = node.node
@@ -902,34 +1072,43 @@ class SecretsDetector:
                 elif hasattr(literal, 'text'):
                     # tree-sitter: decode bytes and strip quotes
                     text = literal.text.decode('utf-8') if isinstance(literal.text, bytes) else literal.text
-                    value = text.strip('"\'')
+                    value = text.strip("'\"")
                 
                 if not value or not isinstance(value, str):
                     continue
                 
-                # CRITICAL FIX: Check HIGH_CONFIDENCE_PATTERNS first
-                # These are precise patterns that should always be detected
-                for pattern_name, (pattern, secret_type, confidence) in HIGH_CONFIDENCE_PATTERNS.items():
-                    if pattern.search(value):
-                        entropy = self.calculate_entropy(value)
-                        candidates.append(SecretCandidate(
-                            value=value, key_name=pattern_name, line=node.line,
-                            entropy=entropy, secret_type=secret_type, 
-                            confidence_score=confidence, node=node
-                        ))
-                        break  # Only match once per literal
-                else:
-                    # If no high-confidence match, check general patterns
-                    for pattern_name, (pattern, secret_type) in SECRET_VALUE_PATTERNS.items():
-                        if pattern.search(value):
+                # OPTIMIZATION: Use merged regexes instead of loop
+                
+                # 1. Check High Confidence Regex
+                if self.high_conf_regex:
+                    match = self.high_conf_regex.search(value)
+                    if match:
+                        group_name = match.lastgroup
+                        if group_name and group_name in self.high_conf_map:
+                            pattern_name, secret_type, confidence = self.high_conf_map[group_name]
+                            entropy = self.calculate_entropy(value)
+                            candidates.append(SecretCandidate(
+                                value=value, key_name=pattern_name, line=node.line,
+                                entropy=entropy, secret_type=secret_type, 
+                                confidence_score=confidence, node=node
+                            ))
+                            continue # Found high confidence, skip general
+                
+                # 2. Check General Regex
+                if self.general_regex:
+                    match = self.general_regex.search(value)
+                    if match:
+                        group_name = match.lastgroup
+                        if group_name and group_name in self.general_map:
+                            pattern_name, secret_type = self.general_map[group_name]
                             entropy = self.calculate_entropy(value)
                             candidates.append(SecretCandidate(
                                 value=value, key_name=pattern_name, line=node.line,
                                 entropy=entropy, secret_type=secret_type, node=node
                             ))
-                            break
         
         return candidates
+
     
     @staticmethod
     def calculate_entropy(text: str) -> float:
@@ -965,19 +1144,23 @@ class SecretsDetector:
     
     def _is_secret_key_name(self, name: str) -> bool:
         """Check if a variable/property name suggests a secret."""
-        name_lower = name.lower()
-        for pattern in SECRET_PATTERNS.keys():
-            if re.search(pattern, name_lower):
-                return True
-        return False
+        if not self.secret_key_regex:
+            return False
+        return bool(self.secret_key_regex.search(name))
     
     def _get_secret_type(self, key_name: str) -> str:
         """Get the type of secret based on key name."""
-        key_lower = key_name.lower()
-        for pattern, (secret_type, _) in SECRET_PATTERNS.items():
-            if re.search(pattern, key_lower):
-                return secret_type
+        if not self.secret_key_regex:
+            return "Unknown Secret"
+            
+        match = self.secret_key_regex.search(key_name)
+        if match:
+            group_name = match.lastgroup
+            if group_name and group_name in self.secret_name_map:
+                return self.secret_name_map[group_name][1]
+        
         return "Unknown Secret"
+    
     
     def _check_high_confidence_pattern(self, value: str) -> Optional[Tuple[str, str, int]]:
         """
@@ -999,9 +1182,14 @@ class SecretsDetector:
         if value.lower() in FAKE_VALUES or value in FAKE_VALUES:
             return None
 
-        for pattern_name, (pattern, secret_type, confidence) in HIGH_CONFIDENCE_PATTERNS.items():
-            if pattern.search(value):
-                return (pattern_name, secret_type, confidence)
+        # OPTIMIZATION: Use merged regex
+        if self.high_conf_regex:
+            match = self.high_conf_regex.search(value)
+            if match:
+                group_name = match.lastgroup
+                if group_name and group_name in self.high_conf_map:
+                    return self.high_conf_map[group_name]
+        
         return None
     
     @staticmethod
@@ -1033,7 +1221,7 @@ class SecretsDetector:
         
         # Heuristic: contains sequential digits 0-9 AND sequential letters,
         # strongly suggesting an encoding table
-        if '0123456789' in value and re.search(r'[a-z]{10,}', value, re.IGNORECASE):
+        if '0123456789' in value and self.encoding_table_regex.search(value):
             return True
         
         return False
@@ -1071,12 +1259,16 @@ class SecretsDetector:
             return False
         
         # Check minimum entropy (use class default 4.5 or adjusted per secret type)
+        # Check minimum entropy (use class default 4.5 or adjusted per secret type)
         min_entropy = self.min_entropy  # Default 4.5
-        for pattern, (_, required_entropy) in SECRET_PATTERNS.items():
-            if re.search(pattern, candidate.key_name.lower()):
-                # Use higher of the two thresholds
-                min_entropy = max(self.min_entropy, required_entropy)
-                break
+        
+        if self.secret_key_regex:
+            match = self.secret_key_regex.search(candidate.key_name)
+            if match:
+                group_name = match.lastgroup
+                if group_name and group_name in self.secret_name_map:
+                    _, _, required_entropy = self.secret_name_map[group_name]
+                    min_entropy = max(self.min_entropy, required_entropy)
         
         if candidate.entropy < min_entropy:
             return False
@@ -1240,9 +1432,13 @@ class SecretsDetector:
                 'details': f'Verification error: {str(e)}'
             }
     
-    def _create_finding(self, candidate: SecretCandidate, source_code: str, file_path: str) -> Finding:
+    def _create_finding(self, candidate: SecretCandidate, source_code: str, file_path: str, source_lines: List[str] = None) -> Finding:
         """Create a Finding from a secret candidate."""
-        lines = source_code.split('\n')
+        if source_lines:
+            lines = source_lines
+        else:
+            lines = source_code.split('\n')
+            
         line_content = lines[candidate.line - 1] if candidate.line <= len(lines) else ""
         
         # Mask the secret value for display (but keep raw in metadata)

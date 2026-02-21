@@ -33,6 +33,7 @@ from jsanalyzer.core.finding import (
     Finding, VulnerabilityType, Severity, Location, GateResult,
 )
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
+from jsanalyzer.core.detector_timeout import timeout
 
 logger = logging.getLogger(__name__)
 
@@ -943,6 +944,8 @@ class SemanticBusinessReasoner:
         
         return False
 
+
+    @timeout(60)
     def detect(self, parsed_file: Any, context: Any = None) -> List[Finding]:
         """Full fact-based reasoning pipeline."""
         self._ensure_engines()
@@ -961,16 +964,19 @@ class SemanticBusinessReasoner:
             return []
         
         # Early bailout for minified/large files (performance optimization)
-        # Use AnalyzabilityContext if available, otherwise fallback to heuristic
         should_skip = False
+        
+        # Check context first
         if context and hasattr(context, 'should_skip_aggressive_detectors'):
-            should_skip = context.should_skip_aggressive_detectors
-            if should_skip:
+            if context.should_skip_aggressive_detectors:
+                should_skip = True
                 logger.debug(
                     f"SemanticBusinessReasoner: Skipping {file_path} - "
                     f"minified file (score: {getattr(context, 'minification_score', 0):.2f})"
                 )
-        elif self._is_heavily_minified_or_too_large(source):
+
+        # Also check size heuristic if not already skipped
+        if not should_skip and self._is_heavily_minified_or_too_large(source):
             should_skip = True
             logger.debug(
                 f"SemanticBusinessReasoner: Skipping {file_path} "

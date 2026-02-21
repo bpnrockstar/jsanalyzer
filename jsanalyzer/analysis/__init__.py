@@ -175,6 +175,13 @@ from jsanalyzer.analysis.global_data_graph import (
     DataEdge,
 )
 
+# PHASE 5: Cross-File Module Resolution
+from jsanalyzer.analysis.module_resolver import (
+    ModuleResolver,
+    ResolvedImport,
+    ModuleDependency,
+)
+
 # Filters
 from jsanalyzer.analysis.false_positive_filter import FalsePositiveFilter, filter_findings
 from jsanalyzer.analysis.exploit_chain_detector import ExploitChainDetector
@@ -347,6 +354,11 @@ __all__ = [
     "GlobalDataGraph",
     "GlobalSymbol",
     "DataEdge",
+
+    # PHASE 5: Cross-File Module Resolution
+    "ModuleResolver",
+    "ResolvedImport",
+    "ModuleDependency",
 
     # PHASE 2: Execution Context + Type Inference
     "ExecutionContextDetector",

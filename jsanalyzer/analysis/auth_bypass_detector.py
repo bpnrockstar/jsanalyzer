@@ -11,6 +11,7 @@ from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Locati
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
 from jsanalyzer.analysis.call_graph import CallGraph
 from jsanalyzer.analysis.symbolic_executor import ExecutionState
+from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class AuthBypassDetector:
         self.parser = ASTParser()
         self.call_graph: Optional[CallGraph] = None
         self.source_code: str = ""
+        self._query_engine: Optional[ASTQueryEngine] = None
     
     def detect(self, parsed_file: Any, symbolic_state: Optional[ExecutionState] = None, context=None) -> List[Finding]:
         """
@@ -98,6 +100,14 @@ class AuthBypassDetector:
         ast = self.parser.parse(source_code)
         if not ast:
             return findings
+
+        # Initialize AST Query Engine (use shared if available)
+        self._query_engine = getattr(parsed_file, 'query_engine', None)
+        if not self._query_engine:
+            try:
+                self._query_engine = ASTQueryEngine(ast, source_code, self.parser)
+            except Exception:
+                self._query_engine = None
         
         # Build call graph for server-call detection
         self.call_graph = CallGraph().build(source_code)
@@ -198,9 +208,30 @@ class AuthBypassDetector:
         return conditions
     
     def _is_role_check(self, test_node: Any) -> bool:
-        """Check if condition tests role/permission."""
-        code = self._node_to_code(test_node)
-        return any(prop.lower() in code.lower() for prop in ROLE_PROPERTIES)
+        """Check if condition tests role/permission using AST."""
+        if not self._query_engine:
+             code = self._node_to_code(test_node)
+             return any(prop.lower() in code.lower() for prop in ROLE_PROPERTIES)
+
+        # Inspect identifier and member expression usage
+        for node in self.parser.walk(test_node):
+            node_type = self._query_engine._node_type(node)
+            
+            # Check property names (e.g. user.role, user.isAdmin)
+            if node_type == 'MemberExpression':
+                prop = self._query_engine._get_field(node, 'property')
+                if prop:
+                    prop_name = self._query_engine._get_text(prop)
+                    if any(p.lower() == prop_name.lower() or p.lower() in prop_name.lower() for p in ROLE_PROPERTIES):
+                        return True
+            
+            # Check identifiers (e.g. isAdmin)
+            elif node_type == 'Identifier':
+                name = self._query_engine._get_text(node)
+                if any(p.lower() == name.lower() for p in ROLE_PROPERTIES):
+                    return True
+                    
+        return False
     
     def _extract_checked_variable(self, condition: Any) -> str:
         """Extract the variable being checked in condition."""
@@ -219,6 +250,23 @@ class AuthBypassDetector:
     
     def _has_server_call(self, func_node: ASTNode) -> bool:
         """Check if function makes server-side API call."""
+        if self._query_engine:
+            # Use ASTQueryEngine to find calls
+            calls = self._query_engine.find_calls_in_scope(func_node)
+            for call in calls:
+                callee = self._query_engine._get_callee_name(call)
+                if not callee:
+                    continue
+                callee_lower = callee.lower()
+                
+                # Check against API patterns
+                if any(callee_lower == api.lower() or callee_lower.endswith('.' + api.lower()) for api in API_PATTERNS):
+                    return True
+                if any(api in callee_lower for api in ['$.ajax', '$.get', '$.post', 'http.get', 'http.post']):
+                    return True
+            return False
+            
+        # Legacy fallback
         for node in self.parser.walk(func_node.node):
             if node.type == 'CallExpression':
                 callee = self.parser.get_callee_name(node)

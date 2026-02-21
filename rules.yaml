@@ -1211,6 +1211,14 @@ taint_sources:
   "queryParams":            { type: "url", desc: "Angular query params" }
   "paramMap.get":           { type: "url", desc: "Angular param map" }
   "snapshot.params":        { type: "url", desc: "Angular route snapshot params" }
+  "$sce.getTrustedHtml":    { type: "dom", desc: "Angular $sce getTrustedHtml" }
+
+  # ── Svelte / SvelteKit sources (Phase 6) ────────────────────────────
+  "$page.params":           { type: "url", desc: "SvelteKit page params" }
+  "$page.url.searchParams":  { type: "url", desc: "SvelteKit URL search params" }
+  "$page.url.searchParams.get": { type: "url", desc: "SvelteKit URL search param value" }
+  "$page.url.pathname":     { type: "url", desc: "SvelteKit URL pathname" }
+  "$page.url.hash":         { type: "url", desc: "SvelteKit URL hash" }
 
   # ── Server-side inputs (Node.js / Express / Koa / Lambda) ──────────
   "req.body":               { type: "user_input", desc: "Express request body" }
@@ -1362,6 +1370,7 @@ taint_sources:
   "chrome.storage.sync.get": { type: "extension", desc: "Chrome extension sync storage" }
   "importScripts":          { type: "worker", desc: "Worker importScripts" }
   "self.onmessage":         { type: "worker", desc: "Worker message handler" }
+  "onmessage":              { type: "worker", desc: "Worker onmessage handler" }
 
   # ── Module / Dynamic import sources ──────────────────────────────────
   "import":                 { type: "module", desc: "Dynamic import() expression" }
@@ -1458,9 +1467,20 @@ taint_sinks:
   "bypassSecurityTrustResourceUrl": { category: "sanitizer_bypass", desc: "Angular resource URL bypass" }
   "bypassSecurityTrustStyle": { category: "sanitizer_bypass", desc: "Angular style bypass" }
   "nativeElement.innerHTML": { category: "xss", desc: "Angular nativeElement bypass" }
+  "$sce.trustAsHtml":       { category: "sanitizer_bypass", desc: "Angular $sce.trustAsHtml — HTML sanitizer bypass" }
+  "$sce.trustAs":           { category: "sanitizer_bypass", desc: "Angular $sce.trustAs — sanitizer bypass" }
 
   # ── Svelte sinks ────────────────────────────────────────────────────
   "@html":                  { category: "xss", desc: "Svelte @html directive (raw HTML)" }
+  "{@html":                 { category: "xss", desc: "Svelte {@html} — raw HTML injection" }
+
+  # ── Web Worker sinks (Phase 6) ──────────────────────────────────────
+  "postMessage":            { category: "postmessage", desc: "postMessage — sends data to other windows/workers" }
+  "worker.postMessage":     { category: "postmessage", desc: "Worker.postMessage — sends data to worker" }
+
+  # ── Shadow DOM sinks (Phase 6) ──────────────────────────────────────
+  "shadowRoot.innerHTML":   { category: "xss", desc: "Shadow DOM innerHTML — XSS in shadow tree" }
+  "shadowRoot.host.innerHTML": { category: "xss", desc: "Shadow DOM host innerHTML" }
 
   # ── Command injection ───────────────────────────────────────────────
   "child_process.exec":     { category: "command_injection", desc: "child_process.exec" }
@@ -1712,6 +1732,7 @@ sanitizers:
   "parseInt":                { kind: "function" }
   "parseFloat":              { kind: "function" }
   "Number":                  { kind: "function" }
+  "String":                  { kind: "function" }
   "String.fromCharCode":     { kind: "function" }
   "isNaN":                   { kind: "function" }
   "isFinite":                { kind: "function" }

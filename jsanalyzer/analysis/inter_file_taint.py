@@ -25,7 +25,11 @@ from pathlib import Path
 from collections import defaultdict, deque
 
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
-from jsanalyzer.analysis.taint_engine import TaintSource, TaintSink, TaintFlow, TaintType
+from jsanalyzer.analysis.taint_engine import (
+    TaintSource, TaintSink, TaintFlow, TaintType,
+    TAINT_SOURCES as _CANONICAL_TAINT_SOURCES,
+    TAINT_SINKS as _CANONICAL_TAINT_SINKS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,27 +148,12 @@ class InterFileTaintAnalyzer:
     6. Generate cross-file vulnerability reports with reachability confidence.
     """
 
-    # Known taint sources (extended)
-    TAINT_SOURCES = {
-        # Browser DOM sources
-        'location.hash', 'location.search', 'location.href', 'location.pathname',
-        'document.URL', 'document.referrer', 'document.documentURI', 'window.name',
-        'document.cookie',
-        # Web Storage
-        'localStorage.getItem', 'sessionStorage.getItem',
-        'localStorage', 'sessionStorage',
-        # React Router hooks
-        'useParams', 'useSearchParams', 'useLocation', 'useRouter',
-        # Express / Node request
-        'req.body', 'req.query', 'req.params', 'req.headers',
-        'request.body', 'request.query', 'request.params',
-        # PostMessage
-        'event.data', 'e.data', 'evt.data', 'message.data',
-        # URL API
-        'URL', 'URLSearchParams',
-        # Fetch / XHR response (output can be tainted when used as input)
+    # UNIFIED: Derive taint sources from canonical taint_engine.TAINT_SOURCES
+    # plus inter-file-specific extras (response data, jQuery)
+    TAINT_SOURCES = set(_CANONICAL_TAINT_SOURCES.keys()) | {
+        # Inter-file specific extras not in the canonical set
+        'evt.data', 'message.data',
         'response.json', 'response.text',
-        # jQuery
         '$.ajax', 'jQuery.ajax',
     }
 

@@ -1,29 +1,21 @@
 """
 SQL Injection Detector.
 Detects SQL queries constructed using string concatenation or template literals with user input.
+Refactored to use AST traversal and Taint Analysis (Phase 10).
 """
 
 import logging
 import re
-import sys
 from typing import List, Any, Dict, Optional, Set
 from dataclasses import dataclass
 
 from jsanalyzer.core.finding import Finding, VulnerabilityType, Severity, Location, GateResult
 from jsanalyzer.analysis.ast_parser import ASTParser, ASTNode
+from jsanalyzer.analysis.universal_sink_validator import UniversalSinkValidator
+# Lazy import for TaintValidator to avoid circular deps if any
+# though usually safe here
 
 logger = logging.getLogger(__name__)
-
-# SQL Keywords to identify potential queries
-SQL_KEYWORDS = {
-    'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'DROP', 'ALTER', 'CREATE', 'TRUNCATE',
-    'UNION', 'JOIN', 'FROM', 'WHERE', 'HAVING'
-}
-
-# User input sources (simplified list for pattern matching)
-USER_INPUT_IDENTIFIERS = {
-    'req', 'request', 'ctx', 'event', 'input', 'params', 'query', 'body'
-}
 
 @dataclass
 class SQLCandidate:
@@ -31,6 +23,7 @@ class SQLCandidate:
     code: str
     source_var: str
     confidence: str
+    _validation_result: Optional[GateResult] = None
 
 class SQLInjectionDetector:
     """
@@ -40,16 +33,15 @@ class SQLInjectionDetector:
     def __init__(self):
         self.parser = ASTParser()
         self.source_code = ""
+        self._sink_validator: Optional[UniversalSinkValidator] = None
+        self._taint = None
 
-    def detect(self, parsed_file: Any) -> List[Finding]:
+    def detect(self, parsed_file: Any, context=None) -> List[Finding]:
         """Detect SQL injection patterns."""
         if hasattr(parsed_file, 'content'):
             self.source_code = parsed_file.content
-            file_path = getattr(parsed_file, 'file_path', 'unknown')
-             # Handle ParsedFile object
-            if hasattr(parsed_file, 'url'):
-                 file_path = parsed_file.url
-            ast = parsed_file.ast if hasattr(parsed_file, 'ast') else self.parser.parse(self.source_code)
+            file_path = getattr(parsed_file, 'url', None) or getattr(parsed_file, 'file_path', 'unknown')
+            ast = parsed_file.ast
         else:
             self.source_code = str(parsed_file)
             file_path = "unknown"
@@ -60,148 +52,147 @@ class SQLInjectionDetector:
         if not ast:
             return findings
 
-        # Strategy: Walk AST to find BinaryExpression (+) or TemplateLiteral
-        # that combine SQL strings with Variables
-        
-        candidates = self._find_sql_concatenations(ast)
+        # Initialize Taint Validator
+        from jsanalyzer.analysis.taint_validator import TaintValidator
+        try:
+            self._taint = TaintValidator(parsed_file)
+        except Exception:
+            self._taint = None
+            
+        # Initialize Sink Validator (for metadata / secondary checks)
+        self._sink_validator = UniversalSinkValidator(parsed_file, context)
+
+        # Strategy: Walk AST to find SQL patterns
+        candidates = self._find_sql_patterns(ast)
         
         for candidate in candidates:
-            finding = self._create_finding(candidate, file_path)
-            findings.append(finding)
+             # Create finding directly (validation is done during candidate selection via taint)
+             # But we can attach sink validator info if we want extended metadata
+             if self._sink_validator:
+                 # Optional: Re-validate with sink validator for consistent metadata
+                 # This is a bit redundant but keeps the metadata structure consistent
+                 pass 
+                 
+             finding = self._create_finding(candidate, file_path)
+             findings.append(finding)
             
         return findings
     
-    def _find_sql_concatenations(self, ast: Any) -> List[SQLCandidate]:
-        candidates = []
-        node_types_seen = set()
+    def _find_sql_patterns(self, ast: Any) -> List[SQLCandidate]:
+        candidates: List[SQLCandidate] = []
         
-        # Handle Tree-sitter Tree object wrapper
-        if hasattr(ast, 'root_node'):
-            ast = ast.root_node
+        # Manual walk or using parser.walk() 
+        # parser.walk() is cleaner if available and handles both backends
+        for node in self.parser.walk(ast):
+            # Pattern 1: Template Literals
+            if node.type == 'TemplateLiteral' or node.type == 'template_string':
+                candidate = self._analyze_template_literal(node)
+                if candidate:
+                    candidates.append(candidate)
             
-        # Manual AST traversal to handle various node types (Tree-sitter/Esprima/Wrapper)
-        def visitor(node):
-            if not node:
-                return
-            
-            # 1. Get Node Type
-            node_type = None
-            if hasattr(node, 'type'):
-                val = node.type
-                node_type = val() if callable(val) else val
-            elif isinstance(node, dict) and 'type' in node:
-                node_type = node['type']
-                
-            if node_type:
-                node_types_seen.add(str(node_type))
-                if node_type == 'template_string' or node_type == 'TemplateLiteral':
-                    candidates.extend(self._analyze_template_literal(node))
-                elif node_type == 'binary_expression' or node_type == 'BinaryExpression':
-                    candidates.extend(self._analyze_binary_expression(node))
-                
-            # 2. Get Children
-            children = []
-            if hasattr(node, 'children'):
-                val = node.children
-                children = val() if callable(val) else val
-            elif isinstance(node, list):
-                children = node
-            elif isinstance(node, dict):
-                # Esprima style: iterate values
-                for k, v in node.items():
-                    if isinstance(v, (dict, list)):
-                        children.append(v)
-            
-            # Recurse
-            # Tree-sitter returns list of nodes. Esprima might return list of dicts.
-            if isinstance(children, list):
-                for child in children:
-                    visitor(child)
-            elif isinstance(children, dict):
-                visitor(children)
-                
-        visitor(ast)
+            # Pattern 2: Binary Expression (String Concatenation)
+            elif node.type == 'BinaryExpression' or node.type == 'binary_expression':
+                # Optimization: only check if it looks like a string op
+                candidate = self._analyze_binary_expression(node)
+                if candidate:
+                    candidates.append(candidate)
+        
         return candidates
 
-    def _analyze_template_literal(self, node: Any) -> List[SQLCandidate]:
-        """Check if template literal contains SQL keywords and variables."""
-        # Get full text of the template string
-        text = self._get_source(node)
-        if not text:
-            return []
+    def _analyze_template_literal(self, node: Any) -> Optional[SQLCandidate]:
+        """Check if template literal contains SQL keywords and user-controlled variables."""
+        source = self.parser.get_node_text(node)
+        if not source or '${' not in source:
+            return None
             
-        # Check for SQL keywords (case-insensitive)
-        if not self._contains_sql_keywords(text):
-            return []
-            
-        # Check for user input expressions inside ${...}
-        # In tree-sitter, substitutions are children
-        return [SQLCandidate(
-            line=getattr(node, 'start_point', (0,0))[0] + 1,
-            code=text,
-            source_var="Template Variable",
-            confidence="High"
-        )]
-
-    def _analyze_binary_expression(self, node: Any) -> List[SQLCandidate]:
-        """Check if binary expression concatenates SQL and variables."""
-        # We need to flatten the binary expression tree (a + b + c)
-        # For simplicity, we get the whole text and check logic
-        text = self._get_source(node)
-        if not text or len(text) > 500: # optimization
-            return []
-            
-        if not self._contains_sql_keywords(text):
-            return []
-            
-        # Check if it looks like concatenation with a variable
-        # Rough heuristic: Quotes + Variable
-        if re.search(r'[\'"]\s*\+\s*[a-zA-Z_]', text) or re.search(r'[a-zA-Z_]\s*\+\s*[\'"]', text):
-            # Refine: Check if the variable looks like user input (req.body, etc)
-            if any(src in text for src in USER_INPUT_IDENTIFIERS):
-                 return [SQLCandidate(
-                    line=getattr(node, 'start_point', (0,0))[0] + 1,
-                    code=text,
-                    source_var="User Input Concatenation",
-                    confidence="High"
-                )]
+        # Structural check: must look like SQL
+        if not self._contains_sql_keywords(source):
+            return None
         
-        return []
+        # Extract variables
+        id_variables = []
+        # Walk children of the template literal to find identifiers
+        # This handles nested expressions too
+        for child in self.parser.walk(node):
+            if child.type in ['Identifier', 'identifier']:
+                name = self.parser.get_node_text(child)
+                if name and name not in id_variables:
+                    id_variables.append(name)
+        
+        for var in id_variables:
+            is_controlled = self._is_user_controlled(var, node)
+            if is_controlled:
+                 return SQLCandidate(
+                    line=node.line,
+                    code=source,
+                    source_var=var,
+                    confidence="High"
+                )
+        return None
 
-    def _get_source(self, node: Any) -> str:
-        """Extract source code for a node."""
-        # 1. Try node.text (Tree-sitter)
-        if hasattr(node, 'text'):
-            val = node.text
-            if callable(val): val = val()
-            if isinstance(val, bytes):
-                return val.decode('utf-8', errors='replace')
-            if isinstance(val, str):
-                return val
-                
-        # 2. Try byte offsets (Tree-sitter)
-        if hasattr(node, 'start_byte') and hasattr(node, 'end_byte') and self.source_code:
-            try:
-                # Handle source as string (assuming it matches)
-                # Ideally should encode to bytes first, but let's try direct slice if simple
-                return self.source_code[node.start_byte:node.end_byte]
-            except:
-                pass
-                
-        # 3. Try Esprima style (range)
-        if isinstance(node, dict) and 'range' in node and self.source_code:
-            start, end = node['range']
-            return self.source_code[start:end]
+    def _analyze_binary_expression(self, node: Any) -> Optional[SQLCandidate]:
+        """Check if binary expression concatenates SQL and variables."""
+        # Top-level check to assume it's a concatenation chain
+        # If parent is also BinaryExpression (concatenation), we might process duplicates.
+        # Ideally we only process the root of the expression.
+        if getattr(node, 'parent', None):
+             p_type = getattr(node.parent, 'type', '')
+             if p_type == 'BinaryExpression' or p_type == 'binary_expression':
+                 return None
+        
+        text = self.parser.get_node_text(node)
+        if not text or len(text) > 500: 
+            return None
             
-        return ""
+        if not self._contains_sql_keywords(text):
+            return None
+            
+        # Walk the binary tree to find identifiers
+        identifiers = []
+        for child in self.parser.walk(node):
+            if child.type in ['Identifier', 'identifier']:
+                 name = self.parser.get_node_text(child)
+                 if name and name not in identifiers:
+                     identifiers.append(name)
+        
+        for var in identifiers:
+             if self._is_user_controlled(var, node):
+                 return SQLCandidate(
+                    line=node.line,
+                    code=text,
+                    source_var=var,
+                    confidence="High"
+                )
+        return None
+
+    def _is_user_controlled(self, var_name: str, node: Any) -> bool:
+        """Check if variable is user controlled using TaintValidator."""
+        if self._taint:
+            # Check if taint flow reaches this line (tolerance=3)
+            if self._taint.has_user_input_flow(sink_line=node.line, tolerance=3):
+                return True
+                
+        # Fallback heuristics (only if taint failed or unavailable)
+        # Use word boundary matching to avoid false positives like 'requestId', 'bodyParser'
+        import re
+        COMMON_INPUTS = ['req', 'request', 'params', 'query', 'body', 'ctx', 'event', 'input']
+        # Check against common input patterns with word boundaries
+        for inp in COMMON_INPUTS:
+            # Match word boundaries or property access (req.body, params.id, etc.)
+            pattern = r'\b' + re.escape(inp) + r'\b|\b' + re.escape(inp) + r'\.'
+            if re.search(pattern, var_name):
+                return True
+            if var_name.startswith(inp + '.'):
+                return True
+            
+        return False
 
     def _contains_sql_keywords(self, text: str) -> bool:
         """Check for presence of SQL keywords."""
         upper_text = text.upper()
-        # Must contain SELECT/INSERT/UPDATE/DELETE and FROM/INTO/SET/WHERE
-        # to be confident it's SQL
-        primary = {'SELECT', 'INSERT', 'UPDATE', 'DELETE'}
-        secondary = {'FROM', 'INTO', 'SET', 'WHERE', 'VALUES'}
+        # Need at least one primary command and one structural keyword
+        primary = {'SELECT ', 'INSERT ', 'UPDATE ', 'DELETE ', 'DROP ', 'ALTER ', 'CREATE ', 'TRUNCATE '}
+        secondary = {' FROM ', ' INTO ', ' SET ', ' WHERE ', ' VALUES ', ' JOIN ', ' TABLE '}
         
         has_primary = any(k in upper_text for k in primary)
         has_secondary = any(k in upper_text for k in secondary)
@@ -221,6 +212,11 @@ class SQLInjectionDetector:
                 line_end=candidate.line,
                 code_snippet=candidate.code
             ),
+            metadata={
+                "vuln_subtype": "sql_injection",
+                "source_variable": candidate.source_var,
+                "confidence_level": candidate.confidence
+            },
             ast_score=0.8,
             context_score=0.8,
             exploit_score=0.9

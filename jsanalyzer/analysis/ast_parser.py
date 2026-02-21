@@ -284,6 +284,12 @@ class ASTNode:
         """Get starting line number."""
         loc = self.loc
         return loc['start']['line'] if loc else 0
+
+    @property
+    def end_line(self) -> int:
+        """Get ending line number."""
+        loc = self.loc
+        return loc['end']['line'] if loc else 0
     
     @property
     def text(self) -> str:
@@ -1037,24 +1043,43 @@ class ASTParser:
         
         return parts
     
-    def get_callee_name(self, call_node: ASTNode) -> Optional[str]:
+    def get_callee_name(self, call_node: Any) -> Optional[str]:
         """Get the name of the function being called."""
-        if call_node.type not in ('CallExpression', 'NewExpression'):
+        # Handle ASTNode wrapper
+        node = call_node.node if hasattr(call_node, 'node') else call_node
+        
+        if node.type not in ('CallExpression', 'NewExpression', 'call_expression', 'new_expression'):
             return None
         
         # Esprima style first (check for callee attribute)
-        if hasattr(call_node.node, 'callee') and call_node.node.callee is not None:
-            callee = call_node.node.callee
+        if hasattr(node, 'callee') and node.callee is not None:
+            callee = node.callee
             name = self.get_identifier_name(callee)
             return self._normalize_callee_name(name)
         
         # Tree-sitter style (check child_by_field_name is callable)
-        child_by_field = getattr(call_node.node, 'child_by_field_name', None)
+        child_by_field = getattr(node, 'child_by_field_name', None)
         if callable(child_by_field):
-            # Try 'function' (CallExpression) or 'constructor' (NewExpression)
-            callee = child_by_field('function') or child_by_field('constructor')
+            # Try 'function' (JS), 'constructor' (JS), or 'callee' (generic)
+            callee = child_by_field('function') or child_by_field('constructor') or child_by_field('callee')
+            if not callee:
+                # Fallback to first non-punctuation child
+                if hasattr(node, 'children'):
+                    for child in node.children:
+                        if child.type not in ('(', '[', '{', ';', ','):
+                            callee = child
+                            break
+            
             if callee:
                 name = self.get_identifier_name(callee)
+                if not name:
+                    # Final fallback: raw text
+                    raw_text = getattr(callee, 'text', None)
+                    if isinstance(raw_text, bytes):
+                        name = raw_text.decode('utf-8')
+                    elif isinstance(raw_text, str):
+                        name = raw_text
+                
                 return self._normalize_callee_name(name)
         
         return None
@@ -1294,23 +1319,27 @@ class ASTParser:
         Returns:
             List of argument nodes
         """
-        if call_node.type != 'CallExpression':
+        if call_node.type not in ('CallExpression', 'call_expression'):
             return []
         
         raw = call_node.node
+        args = []
         
         # Esprima style
         if hasattr(raw, 'arguments') and isinstance(raw.arguments, list):
-            return raw.arguments
+            args = raw.arguments
         
         # Tree-sitter style — arguments is a child node containing the actual args
-        if hasattr(raw, 'child_by_field_name'):
+        elif hasattr(raw, 'child_by_field_name'):
             args_node = raw.child_by_field_name('arguments')
             if args_node and hasattr(args_node, 'named_children'):
-                return list(args_node.named_children)
-            if args_node and hasattr(args_node, 'children'):
-                return [c for c in args_node.children
+                args = list(args_node.named_children)
+            elif args_node and hasattr(args_node, 'children'):
+                args = [c for c in args_node.children
                         if getattr(c, 'is_named', False)]
+        
+        # Wrap everything in ASTNode
+        return [ASTNode(node=a, parent=call_node, depth=call_node.depth + 1) for a in args]
         
         return []
 

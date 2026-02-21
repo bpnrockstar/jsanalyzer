@@ -17,6 +17,7 @@ class ParsedFile:
     lines: List[str] = field(default_factory=list)
     parsing_error: Optional[str] = None
     parser_backend: Optional[str] = None  # Track which parser was used
+    query_engine: Optional[Any] = None    # Shared ASTQueryEngine instance
 
     def __post_init__(self):
         self.lines = self.content.split('\n')
@@ -30,12 +31,19 @@ class ParsedFile:
         try:
             # Use ASTParser which handles tree-sitter (JSX support) and esprima fallback
             from jsanalyzer.analysis.ast_parser import ASTParser
+            from jsanalyzer.analysis.ast_query_engine import ASTQueryEngine
             
             parser = ASTParser()
             self.ast = parser.parse(self.content, tolerant=True)
             self.parser_backend = parser.backend
             
             if self.ast:
+                # Initialize Query Engine once for all detectors
+                try:
+                     self.query_engine = ASTQueryEngine(self.ast, self.content, parser)
+                except Exception:
+                     pass
+
                 logger.debug(
                     f"Successfully parsed {self.url} using {self.parser_backend} "
                     f"({len(self.lines)} lines)"

@@ -206,11 +206,24 @@ class UnifiedReasoningLayer:
         """Find correlations using heuristics when no explicit rule exists"""
         # Same file/function = likely related
         if self._same_location(finding1, finding2):
+            # Determine combined severity (use the higher one)
+            severity_order = {
+                Severity.CRITICAL: 5,
+                Severity.HIGH: 4,
+                Severity.MEDIUM: 3,
+                Severity.LOW: 2,
+                Severity.INFO: 1
+            }
+            combined_severity = max(
+                finding1.severity, 
+                finding2.severity, 
+                key=lambda s: severity_order.get(s, 0)
+            )
             return FindingCorrelation(
                 finding1=finding1,
                 finding2=finding2,
                 correlation_type=CorrelationType.COMPLEMENTARY,
-                combined_severity=max(finding1.severity, finding2.severity),
+                combined_severity=combined_severity,
                 explanation=f"Multiple vulnerabilities in same location",
                 confidence=0.6
             )
@@ -469,8 +482,6 @@ class UnifiedReasoningLayer:
             
     def _calculate_priority(self, findings: List[Finding]) -> int:
         """Calculate remediation priority (1-10)"""
-        max_severity = max(f.severity for f in findings)
-        
         severity_to_priority = {
             Severity.CRITICAL: 10,
             Severity.HIGH: 8,
@@ -478,6 +489,11 @@ class UnifiedReasoningLayer:
             Severity.LOW: 2,
             Severity.INFO: 1
         }
+        
+        # Find max severity using priority mapping as key (avoids enum comparison)
+        if not findings:
+            return 1
+        max_severity = max((f.severity for f in findings), key=lambda s: severity_to_priority.get(s, 0))
         
         base_priority = severity_to_priority.get(max_severity, 5)
         
